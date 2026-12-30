@@ -365,25 +365,27 @@ class WaveformCanvas(tk.Canvas):
     def _on_release(self, _event) -> None:
         self._drag_mode = None
 
-    def _on_wheel(self, event) -> None:
+    def _on_wheel(self, event) -> str | None:
         if not self._enabled or self.duration <= 0:
-            return
+            return None
         w = max(1, self.winfo_width())
         if event.state & 0x0001:  # Shift : panoramique horizontal
             self.scroll_view("scroll", -1 if event.delta > 0 else 1, "units")
         else:
             ratio = max(0.0, min(1.0, event.x / float(w)))
             self.zoom_by(1.35 if event.delta > 0 else 1.0 / 1.35, ratio)
+        return "break"
 
-    def _on_wheel_linux(self, event, direction: int) -> None:
+    def _on_wheel_linux(self, event, direction: int) -> str | None:
         if not self._enabled or self.duration <= 0:
-            return
+            return None
         w = max(1, self.winfo_width())
         if event.state & 0x0001:
             self.scroll_view("scroll", -direction, "units")
         else:
             ratio = max(0.0, min(1.0, event.x / float(w)))
             self.zoom_by(1.35 if direction > 0 else 1.0 / 1.35, ratio)
+        return "break"
 
     def _pick_tick_step(self, span: float) -> float:
         for step in (0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300):
@@ -589,8 +591,22 @@ class AudioMontageApp(_AppBase):
         ctk.set_default_color_theme("blue")
 
         self.title(APP_TITLE)
-        self.geometry("980x735")
-        self.minsize(880, 695)
+        work_w, work_h = self._get_work_area()
+        self._compact_ui = work_h < 820
+        self._thumb_size: tuple[int, int] = (
+            (160, 90) if self._compact_ui else THUMB_SIZE
+        )
+        self._wave_height: int = 104 if self._compact_ui else 128
+
+        avail_w = max(640, int(work_w - 24))
+        avail_h = max(460, int(work_h - 48))
+        win_w = min(1000, max(860, int(work_w * 0.85)))
+        win_w = min(win_w, avail_w)
+        win_h = min(790, max(480, int(work_h * 0.92 - 38)))
+        win_h = min(win_h, avail_h)
+        self._win_w = win_w
+        self.geometry(f"{win_w}x{win_h}")
+        self.minsize(min(860, win_w), min(460, win_h))
 
         self.settings = load_settings()
         self.msg_queue: queue.Queue = queue.Queue()
@@ -619,6 +635,36 @@ class AudioMontageApp(_AppBase):
         self.after(80, self._poll_queue)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
+    def _get_work_area(self) -> tuple[float, float]:
+        try:
+            win_scaling = float(self._get_window_scaling())
+        except Exception:
+            win_scaling = 1.0
+        if win_scaling <= 0:
+            win_scaling = 1.0
+
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                rect = wintypes.RECT()
+                # SPI_GETWORKAREA (0x0030) : zone utile hors barre des tâches
+                if ctypes.windll.user32.SystemParametersInfoW(
+                    0x0030, 0, ctypes.byref(rect), 0
+                ):
+                    work_w = (rect.right - rect.left) / win_scaling
+                    work_h = (rect.bottom - rect.top) / win_scaling
+                    if work_w > 200 and work_h > 200:
+                        return work_w, work_h
+            except Exception:
+                pass
+
+        logical_w = self.winfo_screenwidth() / win_scaling
+        logical_h = self.winfo_screenheight() / win_scaling
+        # Réserve approximative pour barre des tâches / panneau système
+        return logical_w, max(400.0, logical_h - 48.0)
+
     def _apply_window_icon(self) -> None:
         if sys.platform == "win32":
             ico = _find_icon_file("icon.ico")
@@ -644,16 +690,65 @@ class AudioMontageApp(_AppBase):
         )
 
     def _build_ui(self) -> None:
-        container = ctk.CTkFrame(self, fg_color="transparent")
-        container.pack(fill="both", expand=True, padx=18, pady=12)
+        # Pied de page fixe : export, progression et statut toujours visibles
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.pack(side="bottom", fill="x", padx=18, pady=(4, 10))
+
+        ctk.CTkFrame(footer, height=1, fg_color=("gray75", "gray30")).pack(
+            fill="x", pady=(0, 6)
+        )
+
+        self.run_btn = ctk.CTkButton(
+            footer,
+            text="3. Exporter la vidéo (.mp4)",
+            height=38,
+            font=ctk.CTkFont(size=15, weight="bold"),
+            fg_color=("#1f8b4c", "#239b56"),
+            hover_color=("#186f3c", "#1d8348"),
+            command=self._on_primary_click,
+        )
+        self.run_btn.pack(fill="x", pady=(0, 5))
+
+        self.progress = ctk.CTkProgressBar(footer, height=10)
+        self.progress.set(0.0)
+        self.progress.pack(fill="x", pady=(0, 4))
+
+        bottom = ctk.CTkFrame(footer, fg_color="transparent")
+        bottom.pack(fill="x")
+        self.status_label = ctk.CTkLabel(
+            bottom,
+            text="Prêt. La musique s'arrêtera automatiquement à la fin de la vidéo conservée.",
+            anchor="w",
+            justify="left",
+            wraplength=max(380, self._win_w - 220),
+            text_color=("gray25", "gray80"),
+        )
+        self.status_label.pack(side="left", fill="x", expand=True, padx=(0, 10))
+
+        self.open_btn = ctk.CTkButton(
+            bottom,
+            text="Ouvrir le dossier",
+            width=140,
+            height=28,
+            state="disabled",
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray20", "gray90"),
+            command=self._open_output_folder,
+        )
+        self.open_btn.pack(side="right")
+
+        # Zone supérieure défilable si la hauteur utile de l'écran est insuffisante
+        container = ctk.CTkScrollableFrame(self, fg_color="transparent")
+        container.pack(side="top", fill="both", expand=True, padx=12, pady=(6, 0))
 
         # En-tête épuré
         header = ctk.CTkFrame(container, fg_color="transparent")
-        header.pack(fill="x", pady=(0, 8))
+        header.pack(fill="x", pady=(0, 5))
         ctk.CTkLabel(
             header,
             text=APP_TITLE,
-            font=ctk.CTkFont(size=21, weight="bold"),
+            font=ctk.CTkFont(size=20, weight="bold"),
         ).pack(anchor="w")
         sub_txt = (
             "Remplacement de bande son, découpage musical précis et coupe vidéo exacte — glissez-déposez vidéo et musique"
@@ -675,16 +770,16 @@ class AudioMontageApp(_AppBase):
             border_color=self._default_drop_border,
             corner_radius=10,
         )
-        self.files_card.pack(fill="x", pady=(0, 8))
+        self.files_card.pack(fill="x", pady=(0, 6))
         self.files_card.grid_columnconfigure((0, 1), weight=1, uniform="files")
 
         v_pick_box = ctk.CTkFrame(self.files_card, fg_color="transparent")
-        v_pick_box.grid(row=0, column=0, sticky="ew", padx=12, pady=9)
+        v_pick_box.grid(row=0, column=0, sticky="ew", padx=12, pady=6)
         self.video_btn = ctk.CTkButton(
             v_pick_box,
             text="1. Choisir la vidéo…",
             width=165,
-            height=34,
+            height=32,
             command=self._choose_video,
         )
         self.video_btn.pack(side="left")
@@ -697,12 +792,12 @@ class AudioMontageApp(_AppBase):
         self.video_label.pack(side="left", fill="x", expand=True, padx=(10, 4))
 
         a_pick_box = ctk.CTkFrame(self.files_card, fg_color="transparent")
-        a_pick_box.grid(row=0, column=1, sticky="ew", padx=12, pady=9)
+        a_pick_box.grid(row=0, column=1, sticky="ew", padx=12, pady=6)
         self.audio_btn = ctk.CTkButton(
             a_pick_box,
             text="2. Choisir la musique…",
             width=165,
-            height=34,
+            height=32,
             command=self._choose_audio,
         )
         self.audio_btn.pack(side="left")
@@ -716,11 +811,11 @@ class AudioMontageApp(_AppBase):
 
         # 2. Coupe vidéo exacte (miniatures début & fin côte à côte)
         vid_card = ctk.CTkFrame(container)
-        vid_card.pack(fill="x", pady=(0, 8))
+        vid_card.pack(fill="x", pady=(0, 6))
         vid_card.grid_columnconfigure((0, 1), weight=1, uniform="vtrim")
 
         vid_hdr = ctk.CTkFrame(vid_card, fg_color="transparent")
-        vid_hdr.grid(row=0, column=0, columnspan=2, sticky="ew", padx=12, pady=(8, 4))
+        vid_hdr.grid(row=0, column=0, columnspan=2, sticky="ew", padx=12, pady=(6, 3))
         ctk.CTkLabel(
             vid_hdr,
             text="Coupe vidéo (exacte — réencodage)",
@@ -736,47 +831,47 @@ class AudioMontageApp(_AppBase):
 
         # Colonne gauche : Début vidéo
         vs_col = ctk.CTkFrame(vid_card, fg_color=("gray90", "gray19"), corner_radius=8)
-        vs_col.grid(row=1, column=0, sticky="ew", padx=(12, 6), pady=(0, 10))
+        vs_col.grid(row=1, column=0, sticky="ew", padx=(12, 6), pady=(0, 7))
         self.thumb_start_label = ctk.CTkLabel(
             vs_col,
             text="Image de début",
-            width=THUMB_SIZE[0],
-            height=THUMB_SIZE[1],
+            width=self._thumb_size[0],
+            height=self._thumb_size[1],
             fg_color="#12161f",
             corner_radius=6,
             text_color="#7f8da6",
             font=ctk.CTkFont(size=11),
         )
-        self.thumb_start_label.pack(side="left", padx=8, pady=8)
+        self.thumb_start_label.pack(side="left", padx=6, pady=6)
 
         vs_ctrl = ctk.CTkFrame(vs_col, fg_color="transparent")
-        vs_ctrl.pack(side="left", fill="both", expand=True, padx=(0, 8), pady=8)
+        vs_ctrl.pack(side="left", fill="both", expand=True, padx=(0, 8), pady=6)
         ctk.CTkLabel(vs_ctrl, text="Début vidéo", anchor="w").pack(fill="x")
         self.v_start_slider = ctk.CTkSlider(
             vs_ctrl, from_=0, to=1, command=self._on_v_start_slider
         )
         self.v_start_slider.set(0)
-        self.v_start_slider.pack(fill="x", pady=(6, 8))
+        self.v_start_slider.pack(fill="x", pady=(4, 6))
 
         vs_row = ctk.CTkFrame(vs_ctrl, fg_color="transparent")
         vs_row.pack(fill="x")
         self.v_start_minus_btn = ctk.CTkButton(
             vs_row,
             text="-0,1 s",
-            width=52,
+            width=48,
             height=26,
             command=lambda: self._nudge_video_start(-0.1),
         )
         self.v_start_minus_btn.pack(side="left")
-        self.v_start_entry = ctk.CTkEntry(vs_row, width=90, height=26, justify="center")
+        self.v_start_entry = ctk.CTkEntry(vs_row, width=84, height=26, justify="center")
         self.v_start_entry.insert(0, "00:00.000")
-        self.v_start_entry.pack(side="left", padx=6, fill="x", expand=True)
+        self.v_start_entry.pack(side="left", padx=5, fill="x", expand=True)
         self.v_start_entry.bind("<Return>", lambda _e: self._apply_v_start_entry())
         self.v_start_entry.bind("<FocusOut>", lambda _e: self._apply_v_start_entry())
         self.v_start_plus_btn = ctk.CTkButton(
             vs_row,
             text="+0,1 s",
-            width=52,
+            width=48,
             height=26,
             command=lambda: self._nudge_video_start(0.1),
         )
@@ -784,47 +879,47 @@ class AudioMontageApp(_AppBase):
 
         # Colonne droite : Fin vidéo
         ve_col = ctk.CTkFrame(vid_card, fg_color=("gray90", "gray19"), corner_radius=8)
-        ve_col.grid(row=1, column=1, sticky="ew", padx=(6, 12), pady=(0, 10))
+        ve_col.grid(row=1, column=1, sticky="ew", padx=(6, 12), pady=(0, 7))
         self.thumb_end_label = ctk.CTkLabel(
             ve_col,
             text="Image de fin",
-            width=THUMB_SIZE[0],
-            height=THUMB_SIZE[1],
+            width=self._thumb_size[0],
+            height=self._thumb_size[1],
             fg_color="#12161f",
             corner_radius=6,
             text_color="#7f8da6",
             font=ctk.CTkFont(size=11),
         )
-        self.thumb_end_label.pack(side="left", padx=8, pady=8)
+        self.thumb_end_label.pack(side="left", padx=6, pady=6)
 
         ve_ctrl = ctk.CTkFrame(ve_col, fg_color="transparent")
-        ve_ctrl.pack(side="left", fill="both", expand=True, padx=(0, 8), pady=8)
+        ve_ctrl.pack(side="left", fill="both", expand=True, padx=(0, 8), pady=6)
         ctk.CTkLabel(ve_ctrl, text="Fin vidéo", anchor="w").pack(fill="x")
         self.v_end_slider = ctk.CTkSlider(
             ve_ctrl, from_=0, to=1, command=self._on_v_end_slider
         )
         self.v_end_slider.set(1)
-        self.v_end_slider.pack(fill="x", pady=(6, 8))
+        self.v_end_slider.pack(fill="x", pady=(4, 6))
 
         ve_row = ctk.CTkFrame(ve_ctrl, fg_color="transparent")
         ve_row.pack(fill="x")
         self.v_end_minus_btn = ctk.CTkButton(
             ve_row,
             text="-0,1 s",
-            width=52,
+            width=48,
             height=26,
             command=lambda: self._nudge_video_end(-0.1),
         )
         self.v_end_minus_btn.pack(side="left")
-        self.v_end_entry = ctk.CTkEntry(ve_row, width=90, height=26, justify="center")
+        self.v_end_entry = ctk.CTkEntry(ve_row, width=84, height=26, justify="center")
         self.v_end_entry.insert(0, "00:00.000")
-        self.v_end_entry.pack(side="left", padx=6, fill="x", expand=True)
+        self.v_end_entry.pack(side="left", padx=5, fill="x", expand=True)
         self.v_end_entry.bind("<Return>", lambda _e: self._apply_v_end_entry())
         self.v_end_entry.bind("<FocusOut>", lambda _e: self._apply_v_end_entry())
         self.v_end_plus_btn = ctk.CTkButton(
             ve_row,
             text="+0,1 s",
-            width=52,
+            width=48,
             height=26,
             command=lambda: self._nudge_video_end(0.1),
         )
@@ -832,30 +927,30 @@ class AudioMontageApp(_AppBase):
 
         # 3. Découpage musique + forme d'onde interactive + zoom + pré-écoute
         aud_card = ctk.CTkFrame(container)
-        aud_card.pack(fill="x", pady=(0, 8))
+        aud_card.pack(fill="x", pady=(0, 6))
 
         aud_top = ctk.CTkFrame(aud_card, fg_color="transparent")
-        aud_top.pack(fill="x", padx=12, pady=(8, 6))
+        aud_top.pack(fill="x", padx=12, pady=(6, 4))
 
         ctk.CTkLabel(
             aud_top,
             text="Découpage musique",
             font=ctk.CTkFont(size=13, weight="bold"),
-        ).pack(side="left", padx=(0, 12))
+        ).pack(side="left", padx=(0, 10))
 
         self.play_btn = ctk.CTkButton(
-            aud_top, text="▶ Lire", width=82, height=28, command=self._toggle_play
+            aud_top, text="▶ Lire", width=80, height=26, command=self._toggle_play
         )
         self.play_btn.pack(side="left", padx=(0, 4))
         self.stop_btn = ctk.CTkButton(
-            aud_top, text="■ Stop", width=66, height=28, command=self._stop_playback
+            aud_top, text="■ Stop", width=64, height=26, command=self._stop_playback
         )
         self.stop_btn.pack(side="left", padx=(0, 4))
         self.preview_end_btn = ctk.CTkButton(
             aud_top,
             text="Fin (-3 s)",
-            width=76,
-            height=28,
+            width=74,
+            height=26,
             command=self._preview_last_seconds,
         )
         self.preview_end_btn.pack(side="left", padx=(0, 10))
@@ -880,7 +975,7 @@ class AudioMontageApp(_AppBase):
         self.zoom_in_btn = ctk.CTkButton(
             aud_top,
             text="Zoom +",
-            width=60,
+            width=58,
             height=26,
             command=lambda: self.waveform.zoom_by(1.6, 0.5),
         )
@@ -888,7 +983,7 @@ class AudioMontageApp(_AppBase):
         self.zoom_out_btn = ctk.CTkButton(
             aud_top,
             text="Zoom -",
-            width=60,
+            width=58,
             height=26,
             command=lambda: self.waveform.zoom_by(1.0 / 1.6, 0.5),
         )
@@ -896,7 +991,7 @@ class AudioMontageApp(_AppBase):
         self.zoom_label = ctk.CTkLabel(
             aud_top,
             text="1,0×",
-            width=42,
+            width=40,
             font=ctk.CTkFont(size=11),
             text_color=("gray35", "gray70"),
         )
@@ -910,33 +1005,33 @@ class AudioMontageApp(_AppBase):
             on_range_change=self._on_waveform_range_change,
             on_seek=self._on_waveform_seek,
             on_view_change=self._on_waveform_view_change,
-            height=128,
+            height=self._wave_height,
         )
         self.waveform.pack(fill="x")
 
         self.wave_scrollbar = ctk.CTkScrollbar(
             wave_wrap,
             orientation="horizontal",
-            height=14,
+            height=13,
             command=self.waveform.scroll_view,
         )
         self.wave_scrollbar.set(0.0, 1.0)
-        self.wave_scrollbar.pack(fill="x", pady=(3, 0))
+        self.wave_scrollbar.pack(fill="x", pady=(2, 0))
 
         # Ligne de calage précis Début / Fin musique + bouton "Caler sur vidéo"
         m_row = ctk.CTkFrame(aud_card, fg_color="transparent")
-        m_row.pack(fill="x", padx=12, pady=(6, 9))
+        m_row.pack(fill="x", padx=12, pady=(5, 6))
 
         ctk.CTkLabel(m_row, text="Début (D)", text_color="#2ecc71").pack(side="left")
         self.m_start_minus_btn = ctk.CTkButton(
             m_row,
             text="-0,1 s",
-            width=48,
+            width=44,
             height=26,
             command=lambda: self._nudge_music_start(-0.1),
         )
-        self.m_start_minus_btn.pack(side="left", padx=(6, 3))
-        self.m_start_entry = ctk.CTkEntry(m_row, width=90, height=26, justify="center")
+        self.m_start_minus_btn.pack(side="left", padx=(4, 2))
+        self.m_start_entry = ctk.CTkEntry(m_row, width=84, height=26, justify="center")
         self.m_start_entry.insert(0, "00:00.000")
         self.m_start_entry.pack(side="left")
         self.m_start_entry.bind("<Return>", lambda _e: self._apply_m_start_entry())
@@ -944,22 +1039,22 @@ class AudioMontageApp(_AppBase):
         self.m_start_plus_btn = ctk.CTkButton(
             m_row,
             text="+0,1 s",
-            width=48,
+            width=44,
             height=26,
             command=lambda: self._nudge_music_start(0.1),
         )
-        self.m_start_plus_btn.pack(side="left", padx=(3, 14))
+        self.m_start_plus_btn.pack(side="left", padx=(2, 10))
 
         ctk.CTkLabel(m_row, text="Fin (F)", text_color="#e67e22").pack(side="left")
         self.m_end_minus_btn = ctk.CTkButton(
             m_row,
             text="-0,1 s",
-            width=48,
+            width=44,
             height=26,
             command=lambda: self._nudge_music_end(-0.1),
         )
-        self.m_end_minus_btn.pack(side="left", padx=(6, 3))
-        self.m_end_entry = ctk.CTkEntry(m_row, width=90, height=26, justify="center")
+        self.m_end_minus_btn.pack(side="left", padx=(4, 2))
+        self.m_end_entry = ctk.CTkEntry(m_row, width=84, height=26, justify="center")
         self.m_end_entry.insert(0, "00:00.000")
         self.m_end_entry.pack(side="left")
         self.m_end_entry.bind("<Return>", lambda _e: self._apply_m_end_entry())
@@ -967,16 +1062,16 @@ class AudioMontageApp(_AppBase):
         self.m_end_plus_btn = ctk.CTkButton(
             m_row,
             text="+0,1 s",
-            width=48,
+            width=44,
             height=26,
             command=lambda: self._nudge_music_end(0.1),
         )
-        self.m_end_plus_btn.pack(side="left", padx=(3, 12))
+        self.m_end_plus_btn.pack(side="left", padx=(2, 10))
 
         self.fit_btn = ctk.CTkButton(
             m_row,
             text="Caler fin sur vidéo",
-            width=130,
+            width=122,
             height=26,
             command=self._fit_music_to_video,
         )
@@ -992,12 +1087,12 @@ class AudioMontageApp(_AppBase):
 
         # 4. Niveaux sonores, son d'origine & fondus
         mix_card = ctk.CTkFrame(container)
-        mix_card.pack(fill="x", pady=(0, 10))
+        mix_card.pack(fill="x", pady=(0, 6))
         mix_card.grid_columnconfigure((0, 1), weight=1, uniform="mix")
 
-        # Ligne 1 : volumes + normalisation
+        # Ligne 1 : volumes
         vol_mus_box = ctk.CTkFrame(mix_card, fg_color="transparent")
-        vol_mus_box.grid(row=0, column=0, sticky="ew", padx=12, pady=(8, 4))
+        vol_mus_box.grid(row=0, column=0, sticky="ew", padx=12, pady=(6, 2))
         vm_top = ctk.CTkFrame(vol_mus_box, fg_color="transparent")
         vm_top.pack(fill="x")
         ctk.CTkLabel(vm_top, text="Niveau musique").pack(side="left")
@@ -1013,10 +1108,10 @@ class AudioMontageApp(_AppBase):
             command=self._on_music_vol,
         )
         self.music_vol_slider.set(100)
-        self.music_vol_slider.pack(fill="x", pady=(2, 0))
+        self.music_vol_slider.pack(fill="x", pady=(1, 0))
 
         vol_orig_box = ctk.CTkFrame(mix_card, fg_color="transparent")
-        vol_orig_box.grid(row=0, column=1, sticky="ew", padx=12, pady=(8, 4))
+        vol_orig_box.grid(row=0, column=1, sticky="ew", padx=12, pady=(6, 2))
         vo_top = ctk.CTkFrame(vol_orig_box, fg_color="transparent")
         vo_top.pack(fill="x")
         self.orig_title_label = ctk.CTkLabel(vo_top, text="Son d'origine")
@@ -1033,11 +1128,11 @@ class AudioMontageApp(_AppBase):
             command=self._on_orig_vol,
         )
         self.orig_vol_slider.set(0)
-        self.orig_vol_slider.pack(fill="x", pady=(2, 0))
+        self.orig_vol_slider.pack(fill="x", pady=(1, 0))
 
         # Ligne 2 : fondus + normalisation
         fade_in_box = ctk.CTkFrame(mix_card, fg_color="transparent")
-        fade_in_box.grid(row=1, column=0, sticky="ew", padx=12, pady=(2, 9))
+        fade_in_box.grid(row=1, column=0, sticky="ew", padx=12, pady=(2, 5))
         fi_top = ctk.CTkFrame(fade_in_box, fg_color="transparent")
         fi_top.pack(fill="x")
         ctk.CTkLabel(fi_top, text="Fondu entrée").pack(side="left")
@@ -1053,10 +1148,10 @@ class AudioMontageApp(_AppBase):
             command=self._on_fade_change,
         )
         self.fade_in_slider.set(0)
-        self.fade_in_slider.pack(fill="x", pady=(2, 0))
+        self.fade_in_slider.pack(fill="x", pady=(1, 0))
 
         fade_out_box = ctk.CTkFrame(mix_card, fg_color="transparent")
-        fade_out_box.grid(row=1, column=1, sticky="ew", padx=12, pady=(2, 9))
+        fade_out_box.grid(row=1, column=1, sticky="ew", padx=12, pady=(2, 5))
         fo_top = ctk.CTkFrame(fade_out_box, fg_color="transparent")
         fo_top.pack(fill="x")
         ctk.CTkLabel(fo_top, text="Fondu sortie").pack(side="left")
@@ -1072,7 +1167,7 @@ class AudioMontageApp(_AppBase):
             command=self._on_fade_change,
         )
         self.fade_out_slider.set(0)
-        self.fade_out_slider.pack(fill="x", pady=(2, 0))
+        self.fade_out_slider.pack(fill="x", pady=(1, 0))
 
         self.normalize_var = ctk.BooleanVar(value=False)
         self.normalize_chk = ctk.CTkCheckBox(
@@ -1081,48 +1176,8 @@ class AudioMontageApp(_AppBase):
             variable=self.normalize_var,
         )
         self.normalize_chk.grid(
-            row=2, column=0, columnspan=2, sticky="w", padx=12, pady=(0, 8)
+            row=2, column=0, columnspan=2, sticky="w", padx=12, pady=(0, 6)
         )
-
-        # 5. Export + progression + ouvrir le dossier
-        self.run_btn = ctk.CTkButton(
-            container,
-            text="3. Exporter la vidéo (.mp4)",
-            height=42,
-            font=ctk.CTkFont(size=15, weight="bold"),
-            fg_color=("#1f8b4c", "#239b56"),
-            hover_color=("#186f3c", "#1d8348"),
-            command=self._on_primary_click,
-        )
-        self.run_btn.pack(fill="x", pady=(0, 7))
-
-        self.progress = ctk.CTkProgressBar(container, height=10)
-        self.progress.set(0.0)
-        self.progress.pack(fill="x", pady=(0, 5))
-
-        bottom = ctk.CTkFrame(container, fg_color="transparent")
-        bottom.pack(fill="x")
-        self.status_label = ctk.CTkLabel(
-            bottom,
-            text="Prêt. La musique s'arrêtera automatiquement à la fin de la vidéo conservée.",
-            anchor="w",
-            justify="left",
-            text_color=("gray25", "gray80"),
-        )
-        self.status_label.pack(side="left", fill="x", expand=True, padx=(0, 10))
-
-        self.open_btn = ctk.CTkButton(
-            bottom,
-            text="Ouvrir le dossier",
-            width=140,
-            height=30,
-            state="disabled",
-            fg_color="transparent",
-            border_width=1,
-            text_color=("gray20", "gray90"),
-            command=self._open_output_folder,
-        )
-        self.open_btn.pack(side="right")
 
     # ---- Glisser-déposer ----
     def _register_drop_zone(self) -> None:
@@ -1316,7 +1371,7 @@ class AudioMontageApp(_AppBase):
         v_dur = self.video_info.duration_sec
 
         def _worker() -> None:
-            img = extract_video_thumbnail(v_path, ts, v_dur, ffmpeg, THUMB_SIZE)
+            img = extract_video_thumbnail(v_path, ts, v_dur, ffmpeg, self._thumb_size)
             if img is not None:
                 self.msg_queue.put(("thumb", which, seq, img))
 
