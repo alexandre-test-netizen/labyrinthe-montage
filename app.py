@@ -6,6 +6,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 import traceback
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing import Callable
 from urllib.parse import unquote, urlparse
 
 import customtkinter as ctk
+from PIL import Image, ImageTk
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -29,11 +31,13 @@ from audio_engine import (
     VIDEO_EXTENSIONS,
     AudioPreviewPlayer,
     CancelledError,
+    ClipPreviewData,
     ExportSettings,
     MediaInfo,
     PreparedAudio,
     app_base_dir,
     export_video_with_music,
+    extract_clip_preview,
     extract_video_thumbnail,
     find_ffmpeg,
     format_time_ms,
@@ -59,6 +63,25 @@ APP_TITLE = "Labyrinthe Montage Audio"
 THUMB_SIZE = (192, 108)
 RULER_H = 22
 MAX_ZOOM = 64.0
+CLIP_PREVIEW_SEC = 3.0
+CLIP_PREVIEW_FPS = 12.0
+
+VIDEO_FADE_LABEL_TO_TYPE: dict[str, str] = {
+    "Aucun": "none",
+    "Noir": "black",
+    "Blanc": "white",
+    "Flou": "blur",
+}
+VIDEO_FADE_TYPE_TO_LABEL: dict[str, str] = {
+    v: k for k, v in VIDEO_FADE_LABEL_TO_TYPE.items()
+}
+VIDEO_FADE_LABELS = list(VIDEO_FADE_LABEL_TO_TYPE.keys())
+VIDEO_FADE_DUR_VALUES = (0.0, 0.3, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0)
+VIDEO_FADE_DUR_LABELS = [f"{v:.1f} s".replace(".", ",") for v in VIDEO_FADE_DUR_VALUES]
+VIDEO_FADE_LABEL_TO_DUR: dict[str, float] = dict(
+    zip(VIDEO_FADE_DUR_LABELS, VIDEO_FADE_DUR_VALUES)
+)
+VIDEO_FADE_DEFAULT_DUR_LABEL = "1,0 s"
 
 
 class _DummyStream:
@@ -130,7 +153,7 @@ def _short_name(path: Path, max_len: int = 34) -> str:
 
 
 class WaveformCanvas(tk.Canvas):
-    """Forme d'onde interactive : zoom, panoramique, poignées Début/Fin, fondus et curseur animé."""
+    """Forme d'onde / frise interactive : zoom, panoramique, poignées D/F, fondus et curseur animé."""
 
     def __init__(
         self,
@@ -160,6 +183,14 @@ class WaveformCanvas(tk.Canvas):
         self.video_kept_dur: float | None = None
         self.fade_in: float = 0.0
         self.fade_out: float = 0.0
+
+        self.min_selection: float = 0.1
+        self.wave_color: str = "#4ea1f3"
+        self.flat_mode: bool = False
+        self.empty_message: str = ""
+        self.placeholder_text: str = (
+            "Chargez une vidéo ou une musique pour afficher la forme d'onde"
+        )
 
         self.view_start: float = 0.0
         self.view_end: float = 0.0
@@ -194,19 +225,69 @@ class WaveformCanvas(tk.Canvas):
         self.playhead = 0.0
         self.view_start = 0.0
         self.view_end = 0.0
+        self.min_selection = 0.1
+        self.wave_color = "#4ea1f3"
+        self.flat_mode = False
+        self.empty_message = ""
         self._on_view_change(0.0, 1.0, 1.0)
         self.redraw()
 
-    def set_audio(self, peaks: list[tuple[float, float]], duration: float) -> None:
+    def set_timeline(
+        self,
+        peaks: list[tuple[float, float]],
+        duration: float,
+        sel_start: float = 0.0,
+        sel_end: float | None = None,
+        min_selection: float = 0.1,
+        preserve_view: bool = False,
+        wave_color: str = "#4ea1f3",
+        empty_message: str = "",
+        flat_mode: bool = False,
+        playhead: float | None = None,
+    ) -> None:
         self.peaks = peaks
         self.duration = max(0.0, duration)
-        self.sel_start = 0.0
-        self.sel_end = self.duration
-        self.playhead = 0.0
-        self.view_start = 0.0
-        self.view_end = self.duration
+        self.min_selection = max(0.01, min_selection)
+        self.wave_color = wave_color
+        self.empty_message = empty_message
+        self.flat_mode = flat_mode
+
+        target_end = self.duration if sel_end is None else sel_end
+        self.sel_start = max(0.0, min(sel_start, self.duration))
+        self.sel_end = max(self.sel_start, min(target_end, self.duration))
+
+        if playhead is not None:
+            self.playhead = max(0.0, min(playhead, self.duration))
+        elif not preserve_view:
+            self.playhead = self.sel_start
+        else:
+            self.playhead = max(0.0, min(self.playhead, self.duration))
+
+        if preserve_view and self.duration > 0 and self.view_end > self.view_start:
+            span = min(self.duration, max(0.01, self.view_end - self.view_start))
+            vs = max(0.0, min(self.view_start, self.duration - span))
+            self.view_start = vs
+            self.view_end = vs + span
+        else:
+            self.view_start = 0.0
+            self.view_end = self.duration
+
         self._emit_view()
         self.redraw()
+
+    def set_audio(self, peaks: list[tuple[float, float]], duration: float) -> None:
+        self.set_timeline(
+            peaks=peaks,
+            duration=duration,
+            sel_start=0.0,
+            sel_end=duration,
+            min_selection=0.1,
+            preserve_view=False,
+            wave_color="#4ea1f3",
+            empty_message="",
+            flat_mode=False,
+            playhead=0.0,
+        )
 
     def set_selection(self, start: float, end: float, redraw: bool = True) -> None:
         self.sel_start = max(0.0, min(start, self.duration))
@@ -345,14 +426,15 @@ class WaveformCanvas(tk.Canvas):
             return
         w = max(1, self.winfo_width())
         t = self._x_to_time(event.x, w)
+        min_sel = min(self.min_selection, self.duration)
         if self._drag_mode == "start":
-            new_s = max(0.0, min(t, self.sel_end - 0.1))
+            new_s = max(0.0, min(t, self.sel_end - min_sel))
             if abs(new_s - self.sel_start) > 1e-4:
                 self.sel_start = new_s
                 self._on_range_change(self.sel_start, self.sel_end)
                 self.redraw()
         elif self._drag_mode == "end":
-            new_e = max(self.sel_start + 0.1, min(t, self.duration))
+            new_e = max(self.sel_start + min_sel, min(t, self.duration))
             if abs(new_e - self.sel_end) > 1e-4:
                 self.sel_end = new_e
                 self._on_range_change(self.sel_start, self.sel_end)
@@ -409,12 +491,12 @@ class WaveformCanvas(tk.Canvas):
         mid_y = (wave_top + wave_bot) / 2.0
         half_amp = max(8.0, (wave_bot - wave_top) / 2.0 - 2.0)
 
-        if self.duration <= 0 or not self.peaks:
+        if self.duration <= 0 or (not self.peaks and not self.flat_mode):
             self.create_line(0, mid_y, w, mid_y, fill="#273145")
             self.create_text(
                 w / 2.0,
                 mid_y,
-                text="Sélectionnez ou déposez une musique pour afficher sa forme d'onde",
+                text=self.placeholder_text,
                 fill="#7f8da6",
                 font=("TkDefaultFont", 10),
             )
@@ -442,7 +524,7 @@ class WaveformCanvas(tk.Canvas):
         # Ligne zéro centrale
         self.create_line(0, mid_y, w, mid_y, fill="#2b364d")
 
-        # Point de coupure effectif (si la vidéo est plus courte que la sélection)
+        # Point de coupure effectif (si la vidéo est plus courte que la sélection musicale)
         eff_end = self.sel_end
         video_cuts_music = False
         if self.video_kept_dur is not None and self.video_kept_dur > 0:
@@ -451,38 +533,62 @@ class WaveformCanvas(tk.Canvas):
                 eff_end = video_cut_t
                 video_cuts_music = True
 
-        # Barres de la forme d'onde (résolution 2 px)
-        n_peaks = len(self.peaks)
-        bar_w = 2
-        for px in range(0, w, bar_w):
-            t0 = self.view_start + (px / float(w)) * span
-            t1 = self.view_start + ((px + bar_w) / float(w)) * span
-            i0 = max(0, min(n_peaks - 1, int(t0 / self.duration * n_peaks)))
-            i1 = max(i0 + 1, min(n_peaks, int(t1 / self.duration * n_peaks) + 1))
+        if self.peaks:
+            # Barres de la forme d'onde (résolution 2 px)
+            n_peaks = len(self.peaks)
+            bar_w = 2
+            for px in range(0, w, bar_w):
+                t0 = self.view_start + (px / float(w)) * span
+                t1 = self.view_start + ((px + bar_w) / float(w)) * span
+                i0 = max(0, min(n_peaks - 1, int(t0 / self.duration * n_peaks)))
+                i1 = max(i0 + 1, min(n_peaks, int(t1 / self.duration * n_peaks) + 1))
 
-            mn = 0.0
-            mx = 0.0
-            for idx in range(i0, i1):
-                p_min, p_max = self.peaks[idx]
-                if p_min < mn:
-                    mn = p_min
-                if p_max > mx:
-                    mx = p_max
+                mn = 0.0
+                mx = 0.0
+                for idx in range(i0, i1):
+                    p_min, p_max = self.peaks[idx]
+                    if p_min < mn:
+                        mn = p_min
+                    if p_max > mx:
+                        mx = p_max
 
-            tc = (t0 + t1) / 2.0
-            if self.sel_start <= tc <= eff_end:
-                color = "#4ea1f3"
-            elif video_cuts_music and eff_end < tc <= self.sel_end:
-                color = "#7a5b32"
-            else:
-                color = "#323d52"
+                tc = (t0 + t1) / 2.0
+                if self.sel_start <= tc <= eff_end:
+                    color = self.wave_color
+                elif video_cuts_music and eff_end < tc <= self.sel_end:
+                    color = "#7a5b32"
+                else:
+                    color = "#323d52"
 
-            y1 = mid_y - mx * half_amp
-            y2 = mid_y - mn * half_amp
-            if y2 - y1 < 1.5:
-                y1 = mid_y - 0.75
-                y2 = mid_y + 0.75
-            self.create_line(px, y1, px, y2, fill=color)
+                y1 = mid_y - mx * half_amp
+                y2 = mid_y - mn * half_amp
+                if y2 - y1 < 1.5:
+                    y1 = mid_y - 0.75
+                    y2 = mid_y + 0.75
+                self.create_line(px, y1, px, y2, fill=color)
+        else:
+            # Mode frise plane (vidéo muette ou piste audio en cours d'extraction)
+            rx0 = max(0.0, self._time_to_x(self.sel_start, w))
+            rx1 = min(float(w), self._time_to_x(eff_end, w))
+            if rx1 > rx0:
+                band_pad = max(10.0, half_amp * 0.45)
+                self.create_rectangle(
+                    rx0,
+                    mid_y - band_pad,
+                    rx1,
+                    mid_y + band_pad,
+                    fill="#1b302b",
+                    outline="#2b5e50",
+                    width=1,
+                )
+            if self.empty_message:
+                self.create_text(
+                    w / 2.0,
+                    mid_y,
+                    text=self.empty_message,
+                    fill="#8fa0ba",
+                    font=("TkDefaultFont", 9),
+                )
 
         # Courbes visuelles des fondus (sur la durée effectivement utilisée)
         eff_dur = max(0.0, eff_end - self.sel_start)
@@ -560,6 +666,282 @@ class WaveformCanvas(tk.Canvas):
             )
 
 
+class ClipPreviewCanvas(tk.Canvas):
+    "Mini-écran cliquable ultra-léger : vignette fixe + aperçu 3 s fluide avec indicateurs."
+
+    IDLE_BORDER = "#2c3548"
+    HOVER_BORDER = "#5a6f94"
+    LOAD_BORDER = "#3b8ed0"
+
+    def __init__(
+        self,
+        master,
+        width: int,
+        height: int,
+        placeholder: str,
+        accent_color: str,
+        on_toggle: Callable[[], None],
+    ) -> None:
+        super().__init__(
+            master,
+            width=width,
+            height=height,
+            bg="#12161f",
+            highlightthickness=2,
+            highlightbackground=self.IDLE_BORDER,
+            bd=0,
+            cursor="",
+        )
+        self._canvas_w = width
+        self._canvas_h = height
+        self._placeholder = placeholder
+        self._accent = accent_color
+        self._on_toggle = on_toggle
+
+        self._enabled = False
+        self._hovered = False
+        self._state = "empty"  # "empty" | "idle" | "loading" | "playing"
+        self._fade_badge = ""
+        self._last_tc = ""
+
+        self._thumb_photo: ImageTk.PhotoImage | None = None
+        self._clip_photo: ImageTk.PhotoImage | None = None
+
+        # Éléments créés une seule fois : pas de delete("all") pendant la lecture
+        self._placeholder_id = self.create_text(
+            width / 2.0,
+            height / 2.0,
+            text=placeholder,
+            fill="#7f8da6",
+            font=("TkDefaultFont", 9),
+        )
+        self._img_id = self.create_image(
+            width / 2.0, height / 2.0, anchor="center", state="hidden"
+        )
+        self._prog_bg_id = self.create_rectangle(
+            0, height - 3, width, height, fill="#1c2331", outline="", state="hidden"
+        )
+        self._prog_fg_id = self.create_rectangle(
+            0, height - 3, 0, height, fill=accent_color, outline="", state="hidden"
+        )
+        self._act_bg_id = self.create_rectangle(
+            4, 4, 42, 20, fill="#0d111a", outline="#3c4860", width=1, state="hidden"
+        )
+        self._act_txt_id = self.create_text(
+            7,
+            12,
+            text="▶ 3s",
+            anchor="w",
+            fill="#eef4ff",
+            font=("TkDefaultFont", 8, "bold"),
+            state="hidden",
+        )
+        self._fade_bg_id = self.create_rectangle(
+            width - 4, 4, width - 4, 20, fill="#0d111a", outline="#6e6036", width=1, state="hidden"
+        )
+        self._fade_txt_id = self.create_text(
+            width - 7,
+            12,
+            text="",
+            anchor="e",
+            fill="#f5d07a",
+            font=("TkDefaultFont", 7, "bold"),
+            state="hidden",
+        )
+        self._kept_bg_id = self.create_rectangle(
+            4, height - 20, 46, height - 5, fill="#0d111a", outline=accent_color, width=1, state="hidden"
+        )
+        self._kept_txt_id = self.create_text(
+            7,
+            height - 12.5,
+            text="GARDÉ",
+            anchor="w",
+            fill=accent_color,
+            font=("TkDefaultFont", 7, "bold"),
+            state="hidden",
+        )
+        self._tc_bg_id = self.create_rectangle(
+            width - 4, height - 20, width - 4, height - 5, fill="#0d111a", outline="#3c4860", width=1, state="hidden"
+        )
+        self._tc_txt_id = self.create_text(
+            width - 7,
+            height - 12.5,
+            text="",
+            anchor="e",
+            fill="#eef4ff",
+            font=("TkDefaultFont", 7, "bold"),
+            state="hidden",
+        )
+
+        self.bind("<Button-1>", self._handle_click)
+        self.bind("<Enter>", self._handle_enter)
+        self.bind("<Leave>", self._handle_leave)
+
+    def _fit_badge(
+        self,
+        txt_id: int,
+        bg_id: int,
+        text: str,
+        visible: bool,
+        pad_x: int = 3,
+        pad_y: int = 1,
+    ) -> None:
+        if not visible or not text:
+            self.itemconfigure(txt_id, state="hidden")
+            self.itemconfigure(bg_id, state="hidden")
+            return
+        self.itemconfigure(txt_id, text=text, state="normal")
+        bbox = self.bbox(txt_id)
+        if bbox:
+            self.coords(
+                bg_id,
+                bbox[0] - pad_x,
+                bbox[1] - pad_y,
+                bbox[2] + pad_x,
+                bbox[3] + pad_y,
+            )
+            self.itemconfigure(bg_id, state="normal")
+        else:
+            self.itemconfigure(bg_id, state="hidden")
+
+    def _refresh_chrome(self) -> None:
+        if self._state == "empty":
+            border = self.IDLE_BORDER
+            cursor = ""
+            self.itemconfigure(self._placeholder_id, state="normal")
+            self.itemconfigure(self._img_id, state="hidden")
+            self.itemconfigure(self._prog_bg_id, state="hidden")
+            self.itemconfigure(self._prog_fg_id, state="hidden")
+            self._fit_badge(self._act_txt_id, self._act_bg_id, "", False)
+            self._fit_badge(
+                self._fade_txt_id, self._fade_bg_id, self._fade_badge, bool(self._fade_badge)
+            )
+            self._fit_badge(self._kept_txt_id, self._kept_bg_id, "", False)
+            self._fit_badge(self._tc_txt_id, self._tc_bg_id, "", False)
+        elif self._state == "idle":
+            border = self.HOVER_BORDER if (self._hovered and self._enabled) else self.IDLE_BORDER
+            cursor = "hand2" if self._enabled else ""
+            self.itemconfigure(self._placeholder_id, state="hidden")
+            if self._thumb_photo is not None:
+                self.itemconfigure(self._img_id, image=self._thumb_photo, state="normal")
+            self.itemconfigure(self._prog_bg_id, state="hidden")
+            self.itemconfigure(self._prog_fg_id, state="hidden")
+            self._fit_badge(self._act_txt_id, self._act_bg_id, "▶ 3s", self._enabled)
+            self.itemconfigure(self._act_bg_id, outline="#3c4860")
+            self._fit_badge(
+                self._fade_txt_id, self._fade_bg_id, self._fade_badge, bool(self._fade_badge)
+            )
+            self._fit_badge(self._kept_txt_id, self._kept_bg_id, "", False)
+            self._fit_badge(self._tc_txt_id, self._tc_bg_id, "", False)
+        elif self._state == "loading":
+            border = self.LOAD_BORDER
+            cursor = "hand2" if self._enabled else ""
+            self.itemconfigure(self._placeholder_id, state="hidden")
+            if self._thumb_photo is not None:
+                self.itemconfigure(self._img_id, image=self._thumb_photo, state="normal")
+            self.itemconfigure(self._prog_bg_id, state="hidden")
+            self.itemconfigure(self._prog_fg_id, state="hidden")
+            self._fit_badge(self._act_txt_id, self._act_bg_id, "■ Chargement…", True)
+            self.itemconfigure(self._act_bg_id, outline=self.LOAD_BORDER)
+            self._fit_badge(
+                self._fade_txt_id, self._fade_bg_id, self._fade_badge, bool(self._fade_badge)
+            )
+            self._fit_badge(self._kept_txt_id, self._kept_bg_id, "", False)
+            self._fit_badge(self._tc_txt_id, self._tc_bg_id, "", False)
+        else:  # "playing"
+            border = self._accent
+            cursor = "hand2" if self._enabled else ""
+            self.itemconfigure(self._placeholder_id, state="hidden")
+            self.itemconfigure(self._prog_bg_id, state="normal")
+            self.itemconfigure(self._prog_fg_id, state="normal")
+            self._fit_badge(self._act_txt_id, self._act_bg_id, "■ Stop", True)
+            self.itemconfigure(self._act_bg_id, outline=self._accent)
+            self._fit_badge(
+                self._fade_txt_id, self._fade_bg_id, self._fade_badge, bool(self._fade_badge)
+            )
+            self._fit_badge(self._kept_txt_id, self._kept_bg_id, "GARDÉ", True)
+            self._fit_badge(
+                self._tc_txt_id, self._tc_bg_id, self._last_tc, bool(self._last_tc)
+            )
+
+        self.configure(highlightbackground=border, cursor=cursor)
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._enabled = enabled
+        self._refresh_chrome()
+
+    def set_fade_badge(self, text: str) -> None:
+        self._fade_badge = text
+        self._refresh_chrome()
+
+    def reset_empty(self) -> None:
+        self._thumb_photo = None
+        self._clip_photo = None
+        self._last_tc = ""
+        self._state = "empty"
+        self.itemconfigure(self._img_id, image="")
+        self._refresh_chrome()
+
+    def set_thumbnail(self, pil_img: Image.Image) -> None:
+        self._thumb_photo = ImageTk.PhotoImage(pil_img)
+        if self._state == "empty":
+            self._state = "idle"
+        if self._state in ("idle", "loading"):
+            self.itemconfigure(self._img_id, image=self._thumb_photo, state="normal")
+        self._refresh_chrome()
+
+    def set_loading(self) -> None:
+        self._clip_photo = None
+        self._last_tc = ""
+        self._state = "loading"
+        self._refresh_chrome()
+
+    def start_playing(self, first_photo: ImageTk.PhotoImage, timecode: str) -> None:
+        self._clip_photo = first_photo
+        self._last_tc = timecode
+        self._state = "playing"
+        self.itemconfigure(self._img_id, image=first_photo, state="normal")
+        self.coords(self._prog_fg_id, 0, self._canvas_h - 3, 0, self._canvas_h)
+        self._refresh_chrome()
+
+    def update_play_frame(
+        self,
+        photo: ImageTk.PhotoImage | None,
+        timecode: str,
+        progress_0_to_1: float,
+    ) -> None:
+        if self._state != "playing":
+            return
+        if photo is not None:
+            self._clip_photo = photo
+            self.itemconfigure(self._img_id, image=photo)
+        if timecode != self._last_tc:
+            self._last_tc = timecode
+            self._fit_badge(self._tc_txt_id, self._tc_bg_id, timecode, True)
+        bar_w = int(round(self._canvas_w * max(0.0, min(1.0, progress_0_to_1))))
+        self.coords(self._prog_fg_id, 0, self._canvas_h - 3, bar_w, self._canvas_h)
+
+    def stop_to_idle(self) -> None:
+        self._clip_photo = None
+        self._last_tc = ""
+        self._state = "idle" if self._thumb_photo is not None else "empty"
+        self._refresh_chrome()
+
+    def _handle_click(self, _event) -> None:
+        if self._enabled and self._state != "empty":
+            self._on_toggle()
+
+    def _handle_enter(self, _event) -> None:
+        self._hovered = True
+        if self._state == "idle":
+            self._refresh_chrome()
+
+    def _handle_leave(self, _event) -> None:
+        self._hovered = False
+        if self._state == "idle":
+            self._refresh_chrome()
+
+
 if _DND_IMPORTED and TkinterDnD is not None:
 
     class _AppBase(ctk.CTk, TkinterDnD.DnDWrapper):
@@ -617,21 +999,50 @@ class AudioMontageApp(_AppBase):
         self.video_info: MediaInfo | None = None
         self.video_start: float = 0.0
         self.video_end: float = 0.0
+        self._video_load_seq: int = 0
+        self._proc_lock = threading.Lock()
         self._thumb_seq: dict[str, int] = {"start": 0, "end": 0}
         self._thumb_jobs: dict[str, str | None] = {"start": None, "end": None}
-        self._thumb_imgs: dict[str, ctk.CTkImage | None] = {"start": None, "end": None}
+        self._thumb_procs: dict[str, subprocess.Popen | None] = {"start": None, "end": None}
+
+        self._clip_seq: dict[str, int] = {"start": 0, "end": 0}
+        self._clip_procs: dict[str, subprocess.Popen | None] = {"start": None, "end": None}
+        self._clip_loading: dict[str, bool] = {"start": False, "end": False}
+        self._active_clip: str | None = None
+        self._clip_photos: list[ImageTk.PhotoImage] = []
+        self._clip_fps: float = CLIP_PREVIEW_FPS
+        self._clip_start_ts: float = 0.0
+        self._clip_dur_sec: float = 0.0
+        self._clip_play_origin: float = 0.0
+        self._clip_last_idx: int = -1
+        self._clip_tick_job: str | None = None
+        self._clip_wav_path: Path | None = None
 
         self.prepared_audio: PreparedAudio | None = None
         self.music_start: float = 0.0
         self.music_end: float = 0.0
         self._audio_load_seq: int = 0
+        self._audio_loading: bool = False
+        self._orig_vol_with_music: float = 0.0
+        self._orig_vol_no_music: float = 100.0
+        self._last_mode_key: tuple | None = None
         self.player = AudioPreviewPlayer()
         self._tick_job: str | None = None
+        self.video_prepared_audio: PreparedAudio | None = None
+        self._video_audio_seq: int = 0
+        self._video_audio_loading: bool = False
+        self._video_audio_proc: subprocess.Popen | None = None
+        self._timeline_mode: str = "empty"  # "empty" | "music" | "video"
+        self._loaded_player_wav: Path | None = None
+        self._video_playhead: float = 0.0
+        self._music_playhead: float = 0.0
 
         self._build_ui()
         self._register_drop_zone()
         self._set_video_controls_enabled(False)
         self._set_audio_controls_enabled(False)
+        self._update_fade_badges()
+        self._update_mode_ui(force=True)
         self.after(80, self._poll_queue)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -717,7 +1128,7 @@ class AudioMontageApp(_AppBase):
         bottom.pack(fill="x")
         self.status_label = ctk.CTkLabel(
             bottom,
-            text="Prêt. La musique s'arrêtera automatiquement à la fin de la vidéo conservée.",
+            text="Prêt. Choisissez une vidéo (la musique est optionnelle).",
             anchor="w",
             justify="left",
             wraplength=max(380, self._win_w - 220),
@@ -751,9 +1162,9 @@ class AudioMontageApp(_AppBase):
             font=ctk.CTkFont(size=20, weight="bold"),
         ).pack(anchor="w")
         sub_txt = (
-            "Remplacement de bande son, découpage musical précis et coupe vidéo exacte — glissez-déposez vidéo et musique"
+            "Coupe vidéo exacte, fondus vidéo/audio et musique optionnelle — glissez-déposez vidéo et musique"
             if self._dnd_enabled
-            else "Remplacement de bande son, découpage musical précis et coupe vidéo exacte"
+            else "Coupe vidéo exacte, fondus vidéo/audio et musique optionnelle"
         )
         ctk.CTkLabel(
             header,
@@ -801,9 +1212,22 @@ class AudioMontageApp(_AppBase):
             command=self._choose_audio,
         )
         self.audio_btn.pack(side="left")
+        self.clear_audio_btn = ctk.CTkButton(
+            a_pick_box,
+            text="✕",
+            width=28,
+            height=28,
+            state="disabled",
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray30", "gray80"),
+            hover_color=("#d98880", "#922b21"),
+            command=self._clear_audio,
+        )
+        self.clear_audio_btn.pack(side="right", padx=(4, 0))
         self.audio_label = ctk.CTkLabel(
             a_pick_box,
-            text="Aucune musique",
+            text="Aucune musique (optionnel)",
             anchor="w",
             text_color=("gray35", "gray70"),
         )
@@ -818,9 +1242,10 @@ class AudioMontageApp(_AppBase):
         vid_hdr.grid(row=0, column=0, columnspan=2, sticky="ew", padx=12, pady=(6, 3))
         ctk.CTkLabel(
             vid_hdr,
-            text="Coupe vidéo (exacte — réencodage)",
+            text="Coupe vidéo (exacte)",
             font=ctk.CTkFont(size=13, weight="bold"),
         ).pack(side="left")
+
         self.vid_dur_label = ctk.CTkLabel(
             vid_hdr,
             text="Durée conservée : —",
@@ -829,20 +1254,69 @@ class AudioMontageApp(_AppBase):
         )
         self.vid_dur_label.pack(side="right")
 
+        fade_vid_box = ctk.CTkFrame(vid_hdr, fg_color="transparent")
+        fade_vid_box.pack(side="right", padx=(8, 14))
+        ctk.CTkLabel(
+            fade_vid_box,
+            text="Fondu :",
+            font=ctk.CTkFont(size=11),
+            text_color=("gray30", "gray75"),
+        ).pack(side="left", padx=(0, 4))
+        self.v_fade_type_menu = ctk.CTkOptionMenu(
+            fade_vid_box,
+            values=VIDEO_FADE_LABELS,
+            width=78,
+            height=24,
+            font=ctk.CTkFont(size=11),
+            command=self._on_v_fade_type_change,
+        )
+        self.v_fade_type_menu.set("Aucun")
+        self.v_fade_type_menu.pack(side="left", padx=(0, 6))
+        ctk.CTkLabel(
+            fade_vid_box,
+            text="E",
+            font=ctk.CTkFont(size=11),
+            text_color="#2ecc71",
+        ).pack(side="left", padx=(0, 2))
+        self.v_fade_in_menu = ctk.CTkOptionMenu(
+            fade_vid_box,
+            values=VIDEO_FADE_DUR_LABELS,
+            width=66,
+            height=24,
+            font=ctk.CTkFont(size=11),
+            command=self._on_v_fade_dur_change,
+        )
+        self.v_fade_in_menu.set("0,0 s")
+        self.v_fade_in_menu.pack(side="left", padx=(0, 6))
+        ctk.CTkLabel(
+            fade_vid_box,
+            text="S",
+            font=ctk.CTkFont(size=11),
+            text_color="#e67e22",
+        ).pack(side="left", padx=(0, 2))
+        self.v_fade_out_menu = ctk.CTkOptionMenu(
+            fade_vid_box,
+            values=VIDEO_FADE_DUR_LABELS,
+            width=66,
+            height=24,
+            font=ctk.CTkFont(size=11),
+            command=self._on_v_fade_dur_change,
+        )
+        self.v_fade_out_menu.set("0,0 s")
+        self.v_fade_out_menu.pack(side="left")
+
         # Colonne gauche : Début vidéo
         vs_col = ctk.CTkFrame(vid_card, fg_color=("gray90", "gray19"), corner_radius=8)
         vs_col.grid(row=1, column=0, sticky="ew", padx=(12, 6), pady=(0, 7))
-        self.thumb_start_label = ctk.CTkLabel(
+        self.thumb_start_canvas = ClipPreviewCanvas(
             vs_col,
-            text="Image de début",
             width=self._thumb_size[0],
             height=self._thumb_size[1],
-            fg_color="#12161f",
-            corner_radius=6,
-            text_color="#7f8da6",
-            font=ctk.CTkFont(size=11),
+            placeholder="Image de début",
+            accent_color="#2ecc71",
+            on_toggle=lambda: self._toggle_clip_preview("start"),
         )
-        self.thumb_start_label.pack(side="left", padx=6, pady=6)
+        self.thumb_start_canvas.pack(side="left", padx=6, pady=6)
 
         vs_ctrl = ctk.CTkFrame(vs_col, fg_color="transparent")
         vs_ctrl.pack(side="left", fill="both", expand=True, padx=(0, 8), pady=6)
@@ -880,17 +1354,15 @@ class AudioMontageApp(_AppBase):
         # Colonne droite : Fin vidéo
         ve_col = ctk.CTkFrame(vid_card, fg_color=("gray90", "gray19"), corner_radius=8)
         ve_col.grid(row=1, column=1, sticky="ew", padx=(6, 12), pady=(0, 7))
-        self.thumb_end_label = ctk.CTkLabel(
+        self.thumb_end_canvas = ClipPreviewCanvas(
             ve_col,
-            text="Image de fin",
             width=self._thumb_size[0],
             height=self._thumb_size[1],
-            fg_color="#12161f",
-            corner_radius=6,
-            text_color="#7f8da6",
-            font=ctk.CTkFont(size=11),
+            placeholder="Image de fin",
+            accent_color="#e67e22",
+            on_toggle=lambda: self._toggle_clip_preview("end"),
         )
-        self.thumb_end_label.pack(side="left", padx=6, pady=6)
+        self.thumb_end_canvas.pack(side="left", padx=6, pady=6)
 
         ve_ctrl = ctk.CTkFrame(ve_col, fg_color="transparent")
         ve_ctrl.pack(side="left", fill="both", expand=True, padx=(0, 8), pady=6)
@@ -932,11 +1404,8 @@ class AudioMontageApp(_AppBase):
         aud_top = ctk.CTkFrame(aud_card, fg_color="transparent")
         aud_top.pack(fill="x", padx=12, pady=(6, 4))
 
-        ctk.CTkLabel(
-            aud_top,
-            text="Découpage musique",
-            font=ctk.CTkFont(size=13, weight="bold"),
-        ).pack(side="left", padx=(0, 10))
+        self.aud_card_title_label = ctk.CTkLabel(aud_top, text='Découpage musique', font=ctk.CTkFont(size=13, weight='bold'))
+        self.aud_card_title_label.pack(side='left', padx=(0, 10))
 
         self.play_btn = ctk.CTkButton(
             aud_top, text="▶ Lire", width=80, height=26, command=self._toggle_play
@@ -1095,7 +1564,8 @@ class AudioMontageApp(_AppBase):
         vol_mus_box.grid(row=0, column=0, sticky="ew", padx=12, pady=(6, 2))
         vm_top = ctk.CTkFrame(vol_mus_box, fg_color="transparent")
         vm_top.pack(fill="x")
-        ctk.CTkLabel(vm_top, text="Niveau musique").pack(side="left")
+        self.music_vol_title_label = ctk.CTkLabel(vm_top, text="Niveau musique")
+        self.music_vol_title_label.pack(side="left")
         self.music_vol_label = ctk.CTkLabel(
             vm_top, text="100 %", text_color=("gray30", "gray75")
         )
@@ -1117,7 +1587,7 @@ class AudioMontageApp(_AppBase):
         self.orig_title_label = ctk.CTkLabel(vo_top, text="Son d'origine")
         self.orig_title_label.pack(side="left")
         self.orig_vol_label = ctk.CTkLabel(
-            vo_top, text="0 %", text_color=("gray30", "gray75")
+            vo_top, text="100 %", text_color=("gray30", "gray75")
         )
         self.orig_vol_label.pack(side="right")
         self.orig_vol_slider = ctk.CTkSlider(
@@ -1127,7 +1597,7 @@ class AudioMontageApp(_AppBase):
             number_of_steps=100,
             command=self._on_orig_vol,
         )
-        self.orig_vol_slider.set(0)
+        self.orig_vol_slider.set(100)
         self.orig_vol_slider.pack(fill="x", pady=(1, 0))
 
         # Ligne 2 : fondus + normalisation
@@ -1135,7 +1605,8 @@ class AudioMontageApp(_AppBase):
         fade_in_box.grid(row=1, column=0, sticky="ew", padx=12, pady=(2, 5))
         fi_top = ctk.CTkFrame(fade_in_box, fg_color="transparent")
         fi_top.pack(fill="x")
-        ctk.CTkLabel(fi_top, text="Fondu entrée").pack(side="left")
+        self.fade_in_title_label = ctk.CTkLabel(fi_top, text="Fondu entrée")
+        self.fade_in_title_label.pack(side="left")
         self.fade_in_label = ctk.CTkLabel(
             fi_top, text="0,0 s", text_color=("gray30", "gray75")
         )
@@ -1154,7 +1625,8 @@ class AudioMontageApp(_AppBase):
         fade_out_box.grid(row=1, column=1, sticky="ew", padx=12, pady=(2, 5))
         fo_top = ctk.CTkFrame(fade_out_box, fg_color="transparent")
         fo_top.pack(fill="x")
-        ctk.CTkLabel(fo_top, text="Fondu sortie").pack(side="left")
+        self.fade_out_title_label = ctk.CTkLabel(fo_top, text="Fondu sortie")
+        self.fade_out_title_label.pack(side="left")
         self.fade_out_label = ctk.CTkLabel(
             fo_top, text="0,0 s", text_color=("gray30", "gray75")
         )
@@ -1266,6 +1738,425 @@ class AudioMontageApp(_AppBase):
         if path_str:
             self._load_video_file(Path(path_str))
 
+    def _get_video_fade_type(self) -> str:
+        return VIDEO_FADE_LABEL_TO_TYPE.get(self.v_fade_type_menu.get(), "none")
+
+    def _get_video_fade_in(self) -> float:
+        if self._get_video_fade_type() == "none":
+            return 0.0
+        return VIDEO_FADE_LABEL_TO_DUR.get(self.v_fade_in_menu.get(), 0.0)
+
+    def _get_video_fade_out(self) -> float:
+        if self._get_video_fade_type() == "none":
+            return 0.0
+        return VIDEO_FADE_LABEL_TO_DUR.get(self.v_fade_out_menu.get(), 0.0)
+
+    def _on_v_fade_type_change(self, choice: str) -> None:
+        if choice != "Aucun":
+            if (
+                VIDEO_FADE_LABEL_TO_DUR.get(self.v_fade_in_menu.get(), 0.0) == 0.0
+                and VIDEO_FADE_LABEL_TO_DUR.get(self.v_fade_out_menu.get(), 0.0) == 0.0
+            ):
+                self.v_fade_in_menu.set(VIDEO_FADE_DEFAULT_DUR_LABEL)
+                self.v_fade_out_menu.set(VIDEO_FADE_DEFAULT_DUR_LABEL)
+        self._stop_clip_preview()
+        self._update_fade_badges()
+        self._update_mode_ui(force=True)
+
+    def _on_v_fade_dur_change(self, _choice: str) -> None:
+        self._stop_clip_preview()
+        self._update_fade_badges()
+
+    def _update_fade_badges(self) -> None:
+        ftype = self._get_video_fade_type()
+        if ftype == "none":
+            self.thumb_start_canvas.set_fade_badge("")
+            self.thumb_end_canvas.set_fade_badge("")
+            return
+        label = VIDEO_FADE_TYPE_TO_LABEL.get(ftype, "")
+        fi = self._get_video_fade_in()
+        fo = self._get_video_fade_out()
+        if self.video_info is not None:
+            v_dur = max(0.0, self.video_end - self.video_start)
+            eff_fi = min(fi, v_dur)
+            eff_fo = min(fo, v_dur)
+            if eff_fi + eff_fo > v_dur and (eff_fi + eff_fo) > 0:
+                ratio = v_dur / (eff_fi + eff_fo)
+                eff_fi *= ratio
+                eff_fo *= ratio
+        else:
+            eff_fi, eff_fo = fi, fo
+        self.thumb_start_canvas.set_fade_badge(
+            f"{label} {eff_fi:.1f}s".replace(".", ",") if eff_fi >= 0.05 else ""
+        )
+        self.thumb_end_canvas.set_fade_badge(
+            f"{label} {eff_fo:.1f}s".replace(".", ",") if eff_fo >= 0.05 else ""
+        )
+
+    def _set_orig_vol_display(self, pct: float) -> None:
+        clamped = int(round(max(0.0, min(100.0, pct))))
+        self.orig_vol_slider.set(clamped)
+        self.orig_vol_label.configure(text=f"{clamped} %")
+
+    def _describe_ready_status(self) -> str:
+        if self.video_info is None:
+            if self.prepared_audio is not None:
+                return "Musique prête. Choisissez une vidéo pour démarrer."
+            return "Prêt. Choisissez une vidéo (la musique est optionnelle)."
+        if self.prepared_audio is not None:
+            return (
+                "Prêt à exporter ! La musique s'arrêtera à la fin de la vidéo conservée. "
+                "Cliquez sur ▶ 3s pour vérifier début/fin."
+            )
+        if self.video_info.has_audio and float(self.orig_vol_slider.get()) > 0.05:
+            pct = int(round(float(self.orig_vol_slider.get())))
+            if self._video_audio_loading:
+                return (
+                    f"Mode découpe seule ({pct} %) — extraction de la piste audio "
+                    "d'origine pour la forme d'onde…"
+                )
+            return (
+                f"Mode découpe seule ({pct} %) : glissez D/F sur la forme d'onde "
+                "ou cliquez sur ▶ 3s."
+            )
+        return (
+            "Mode découpe seule (export muet -an) : glissez D/F sur la frise "
+            "ou cliquez sur ▶ 3s."
+        )
+
+    def _update_mode_ui(self, force: bool = False) -> None:
+        has_music = self.prepared_audio is not None
+        has_video = self.video_info is not None
+        v_has_audio = bool(self.video_info is not None and self.video_info.has_audio)
+        orig_pct = int(round(float(self.orig_vol_slider.get())))
+        orig_active = v_has_audio and orig_pct > 0
+        fade_type = self._get_video_fade_type()
+        can_clear = has_music or self._audio_loading
+        key = (
+            self.is_exporting,
+            has_music,
+            has_video,
+            v_has_audio,
+            orig_active,
+            fade_type,
+            can_clear,
+            self._timeline_mode,
+        )
+        if not force and key == self._last_mode_key:
+            return
+        self._last_mode_key = key
+
+        normal_if_idle = "disabled" if self.is_exporting else "normal"
+        self.clear_audio_btn.configure(
+            state="normal" if (can_clear and not self.is_exporting) else "disabled"
+        )
+        self.fit_btn.configure(
+            state=(
+                "normal"
+                if (has_music and has_video and not self.is_exporting)
+                else "disabled"
+            )
+        )
+
+        # Contrôles de fondus vidéo
+        vf_type_state = "normal" if (has_video and not self.is_exporting) else "disabled"
+        vf_dur_state = (
+            "normal"
+            if (has_video and fade_type != "none" and not self.is_exporting)
+            else "disabled"
+        )
+        self.v_fade_type_menu.configure(state=vf_type_state)
+        self.v_fade_in_menu.configure(state=vf_dur_state)
+        self.v_fade_out_menu.configure(state=vf_dur_state)
+
+        # Volume d'origine
+        self.orig_vol_slider.configure(
+            state="normal" if (v_has_audio and not self.is_exporting) else "disabled"
+        )
+        if has_video and not v_has_audio:
+            self.orig_title_label.configure(text="Son d'origine (vidéo muette)")
+        elif not has_music and has_video and v_has_audio and not orig_active:
+            self.orig_title_label.configure(text="Son d'origine (export muet)")
+        else:
+            self.orig_title_label.configure(text="Son d'origine")
+
+        # Musique + fondus audio + loudnorm
+        if has_music:
+            self.music_vol_title_label.configure(text="Niveau musique")
+            self.music_vol_slider.configure(state=normal_if_idle)
+            self.fade_in_title_label.configure(text="Fondu entrée")
+            self.fade_out_title_label.configure(text="Fondu sortie")
+            self.fade_in_slider.configure(state=normal_if_idle)
+            self.fade_out_slider.configure(state=normal_if_idle)
+            self.normalize_chk.configure(
+                text="Normaliser le volume de la musique (loudnorm)",
+                state=normal_if_idle,
+            )
+            export_text = "3. Exporter la vidéo (.mp4)"
+        else:
+            self.music_vol_title_label.configure(text="Niveau musique (optionnel)")
+            self.music_vol_slider.configure(state="disabled")
+            audio_fx_enabled = (not self.is_exporting) and (
+                (not has_video) or orig_active
+            )
+            fx_state = "normal" if audio_fx_enabled else "disabled"
+            if has_video and not orig_active:
+                self.fade_in_title_label.configure(text="Fondu entrée (muet)")
+                self.fade_out_title_label.configure(text="Fondu sortie (muet)")
+                norm_text = "Normaliser le volume audio (loudnorm)"
+                export_text = "3. Exporter la vidéo muette (.mp4)"
+            else:
+                self.fade_in_title_label.configure(text="Fondu entrée (origine)")
+                self.fade_out_title_label.configure(text="Fondu sortie (origine)")
+                norm_text = "Normaliser le son d'origine (loudnorm)"
+                export_text = "3. Exporter la vidéo découpée (.mp4)"
+            self.fade_in_slider.configure(state=fx_state)
+            self.fade_out_slider.configure(state=fx_state)
+            self.normalize_chk.configure(text=norm_text, state=fx_state)
+
+        if not self.is_exporting:
+            self.run_btn.configure(
+                state="normal",
+                text=export_text,
+                fg_color=("#1f8b4c", "#239b56"),
+                hover_color=("#186f3c", "#1d8348"),
+            )
+
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen | None) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            pass
+
+    def _register_proc(
+        self,
+        bucket: dict[str, subprocess.Popen | None],
+        which: str,
+        seq_dict: dict[str, int],
+        seq: int,
+        proc: subprocess.Popen | None,
+    ) -> None:
+        to_kill: subprocess.Popen | None = None
+        with self._proc_lock:
+            if proc is None:
+                if seq == seq_dict[which]:
+                    bucket[which] = None
+            elif seq != seq_dict[which]:
+                to_kill = proc
+            else:
+                bucket[which] = proc
+        if to_kill is not None:
+            self._terminate_proc(to_kill)
+
+    def _cancel_proc(
+        self, bucket: dict[str, subprocess.Popen | None], which: str
+    ) -> None:
+        with self._proc_lock:
+            proc = bucket[which]
+            bucket[which] = None
+        self._terminate_proc(proc)
+
+    def _cancel_thumb_jobs(self) -> None:
+        for which in ("start", "end"):
+            job = self._thumb_jobs[which]
+            if job is not None:
+                try:
+                    self.after_cancel(job)  # type: ignore[arg-type]
+                except Exception:
+                    pass
+                self._thumb_jobs[which] = None
+
+    def _terminate_all_preview_procs(self) -> None:
+        for which in ("start", "end"):
+            self._cancel_proc(self._thumb_procs, which)
+            self._cancel_proc(self._clip_procs, which)
+
+    def _clip_canvas(self, which: str) -> ClipPreviewCanvas:
+        return self.thumb_start_canvas if which == "start" else self.thumb_end_canvas
+
+    def _cleanup_clip_wav(self) -> None:
+        if self._clip_wav_path is not None:
+            try:
+                self._clip_wav_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._clip_wav_path = None
+
+    def _stop_clip_preview(self) -> None:
+        if self._clip_tick_job is not None:
+            try:
+                self.after_cancel(self._clip_tick_job)
+            except Exception:
+                pass
+            self._clip_tick_job = None
+
+        for which in ("start", "end"):
+            if self._clip_loading[which]:
+                self._clip_seq[which] += 1
+                self._clip_loading[which] = False
+                self._cancel_proc(self._clip_procs, which)
+                self._clip_canvas(which).stop_to_idle()
+
+        if self._active_clip is not None:
+            self._clip_canvas(self._active_clip).stop_to_idle()
+            self._active_clip = None
+
+        self.player.stop_temp()
+        self._clip_photos = []
+        self._clip_last_idx = -1
+        self._cleanup_clip_wav()
+
+    def _pause_main_playback_for_clip(self) -> None:
+        if self._tick_job is not None:
+            try:
+                self.after_cancel(self._tick_job)
+            except Exception:
+                pass
+            self._tick_job = None
+        if self.player.is_playing:
+            self.player.pause()
+        if hasattr(self, "play_btn"):
+            self.play_btn.configure(text="▶ Lire")
+
+    def _toggle_clip_preview(self, which: str) -> None:
+        if self.video_info is None or self.is_exporting:
+            return
+        if self._active_clip == which or self._clip_loading[which]:
+            self._stop_clip_preview()
+            return
+
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            messagebox.showerror(
+                "FFmpeg manquant",
+                "Le fichier ffmpeg.exe (ou ffmpeg) est introuvable à côté du logiciel.",
+            )
+            return
+
+        self._stop_clip_preview()
+        self._pause_main_playback_for_clip()
+
+        self._clip_seq[which] += 1
+        seq = self._clip_seq[which]
+        self._clip_loading[which] = True
+        self._clip_canvas(which).set_loading()
+
+        v_info = self.video_info
+        v_start = self.video_start
+        v_end = self.video_end
+        if which == "start":
+            c_start = v_start
+            c_end = min(v_end, v_start + CLIP_PREVIEW_SEC)
+        else:
+            c_start = max(v_start, v_end - CLIP_PREVIEW_SEC)
+            c_end = v_end
+
+        has_music = self.prepared_audio is not None
+        aud_path = (
+            self.prepared_audio.source_path if self.prepared_audio is not None else None
+        )
+        aud_start = self.music_start if has_music else 0.0
+        aud_end = self.music_end if has_music else 0.0
+        mus_vol = float(self.music_vol_slider.get()) if has_music else 0.0
+        orig_vol = float(self.orig_vol_slider.get()) if v_info.has_audio else 0.0
+        fi_aud = float(self.fade_in_slider.get())
+        fo_aud = float(self.fade_out_slider.get())
+        vf_type = self._get_video_fade_type()
+        vf_in = self._get_video_fade_in()
+        vf_out = self._get_video_fade_out()
+        box = self._thumb_size
+
+        def _on_proc(proc: subprocess.Popen | None) -> None:
+            self._register_proc(self._clip_procs, which, self._clip_seq, seq, proc)
+
+        def _worker() -> None:
+            try:
+                clip = extract_clip_preview(
+                    video_path=v_info.path,
+                    video_info=v_info,
+                    clip_start=c_start,
+                    clip_end=c_end,
+                    video_kept_start=v_start,
+                    video_kept_end=v_end,
+                    box_size=box,
+                    ffmpeg=ffmpeg,
+                    audio_path=aud_path,
+                    audio_start=aud_start,
+                    audio_end=aud_end,
+                    music_volume_pct=mus_vol,
+                    orig_volume_pct=orig_vol,
+                    fade_in_sec=fi_aud,
+                    fade_out_sec=fo_aud,
+                    video_fade_type=vf_type,
+                    video_fade_in_sec=vf_in,
+                    video_fade_out_sec=vf_out,
+                    fps=CLIP_PREVIEW_FPS,
+                    proc_callback=_on_proc,
+                )
+                self.msg_queue.put(("clip_ready", which, seq, clip))
+            except Exception as exc:
+                log_error("Erreur aperçu 3 s", traceback.format_exc())
+                self.msg_queue.put(("clip_error", which, seq, str(exc)))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _start_clip_playback(self, which: str, clip: ClipPreviewData) -> None:
+        if not clip.frames:
+            if clip.wav_path is not None:
+                try:
+                    clip.wav_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._clip_canvas(which).stop_to_idle()
+            self.status_label.configure(
+                text="Aperçu 3 s indisponible pour cet extrait."
+            )
+            return
+
+        photos = [ImageTk.PhotoImage(frame) for frame in clip.frames]
+        self._clip_photos = photos
+        self._clip_fps = max(1.0, clip.fps)
+        self._clip_start_ts = clip.start_sec
+        self._clip_dur_sec = max(0.05, clip.duration_sec)
+        self._clip_last_idx = 0
+        self._active_clip = which
+        self._clip_wav_path = clip.wav_path
+
+        if clip.wav_path is not None and clip.wav_path.is_file():
+            audio_ok = self.player.play_temp_wav(clip.wav_path)
+            if not audio_ok:
+                self.status_label.configure(
+                    text="Aperçu vidéo lancé sans audio (pygame-ce / ffplay indisponible)."
+                )
+
+        self._clip_play_origin = time.monotonic()
+        self._clip_canvas(which).start_playing(
+            photos[0], format_time_ms(clip.start_sec)
+        )
+        self._tick_clip_preview()
+
+    def _tick_clip_preview(self) -> None:
+        self._clip_tick_job = None
+        which = self._active_clip
+        if which is None or not self._clip_photos:
+            return
+        elapsed = max(0.0, time.monotonic() - self._clip_play_origin)
+        if elapsed >= self._clip_dur_sec:
+            self._stop_clip_preview()
+            return
+        idx = min(len(self._clip_photos) - 1, int(elapsed * self._clip_fps))
+        photo = self._clip_photos[idx] if idx != self._clip_last_idx else None
+        self._clip_last_idx = idx
+        tc = format_time_ms(self._clip_start_ts + elapsed)
+        self._clip_canvas(which).update_play_frame(
+            photo, tc, elapsed / self._clip_dur_sec
+        )
+        self._clip_tick_job = self.after(33, self._tick_clip_preview)
+
     def _load_video_file(self, path: Path) -> None:
         ffmpeg = find_ffmpeg()
         if not ffmpeg:
@@ -1279,8 +2170,12 @@ class AudioMontageApp(_AppBase):
         self.settings["last_video_dir"] = str(resolved.parent)
         save_settings(self.settings)
 
+        self._stop_clip_preview()
+        self._video_load_seq += 1
+        seq = self._video_load_seq
+
         self.video_label.configure(
-            text=f"Analyse de {_short_name(resolved, 26)}…",
+            text=f"Analyse de {_short_name(resolved, 28)}…",
             text_color=("gray30", "gray75"),
         )
         self.status_label.configure(text="Analyse de la vidéo…")
@@ -1290,10 +2185,10 @@ class AudioMontageApp(_AppBase):
                 info = inspect_media(resolved, ffmpeg)
                 if not info.has_video or info.duration_sec <= 0.1:
                     raise RuntimeError("Aucune piste vidéo exploitable détectée.")
-                self.msg_queue.put(("video_loaded", info))
+                self.msg_queue.put(("video_loaded", seq, info))
             except Exception as exc:
                 log_error("Erreur analyse vidéo", traceback.format_exc())
-                self.msg_queue.put(("load_error", "vidéo", str(exc)))
+                self.msg_queue.put(("load_error", "vidéo", str(exc), seq))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1310,25 +2205,19 @@ class AudioMontageApp(_AppBase):
             self.v_end_entry,
         ):
             w.configure(state=state)
+        self.thumb_start_canvas.set_enabled(enabled)
+        self.thumb_end_canvas.set_enabled(enabled)
         self._sync_orig_vol_state()
 
     def _sync_orig_vol_state(self) -> None:
-        has_aud = bool(
-            self.video_info is not None
-            and self.video_info.has_audio
-            and not self.is_exporting
-        )
-        self.orig_vol_slider.configure(state="normal" if has_aud else "disabled")
         if self.video_info is not None and not self.video_info.has_audio:
-            self.orig_title_label.configure(text="Son d'origine (vidéo muette)")
-            self.orig_vol_slider.set(0)
-            self.orig_vol_label.configure(text="0 %")
-        else:
-            self.orig_title_label.configure(text="Son d'origine")
+            self._set_orig_vol_display(0)
+        self._update_mode_ui(force=True)
 
-    def _update_video_ui(self) -> None:
+    def _update_video_ui(self, sync_waveform: bool = True) -> None:
         if self.video_info is None:
             self.vid_dur_label.configure(text="Durée conservée : —")
+            self._update_fade_badges()
             self.waveform.set_overlay_params(
                 None,
                 float(self.fade_in_slider.get()),
@@ -1346,7 +2235,13 @@ class AudioMontageApp(_AppBase):
         self.v_end_entry.insert(0, format_time_ms(self.video_end))
         self.v_start_slider.set(self.video_start)
         self.v_end_slider.set(self.video_end)
-        self._update_overlay_and_music_summary()
+        self._update_fade_badges()
+        if self._timeline_mode == "video":
+            if sync_waveform:
+                self.waveform.set_selection(self.video_start, self.video_end)
+            self._update_music_entries()
+        else:
+            self._update_overlay_and_music_summary()
 
     def _schedule_thumb(self, which: str, ts: float) -> None:
         if self.video_info is None:
@@ -1367,11 +2262,18 @@ class AudioMontageApp(_AppBase):
             return
         self._thumb_seq[which] += 1
         seq = self._thumb_seq[which]
+        self._cancel_proc(self._thumb_procs, which)
         v_path = self.video_info.path
         v_dur = self.video_info.duration_sec
+        box = self._thumb_size
+
+        def _on_proc(proc: subprocess.Popen | None) -> None:
+            self._register_proc(self._thumb_procs, which, self._thumb_seq, seq, proc)
 
         def _worker() -> None:
-            img = extract_video_thumbnail(v_path, ts, v_dur, ffmpeg, self._thumb_size)
+            img = extract_video_thumbnail(
+                v_path, ts, v_dur, ffmpeg, box, proc_callback=_on_proc
+            )
             if img is not None:
                 self.msg_queue.put(("thumb", which, seq, img))
 
@@ -1382,6 +2284,7 @@ class AudioMontageApp(_AppBase):
             return
         val = max(0.0, min(float(value), self.video_end - 0.2))
         self.video_start = val
+        self._stop_clip_preview()
         self._update_video_ui()
         self._schedule_thumb("start", val)
 
@@ -1392,6 +2295,7 @@ class AudioMontageApp(_AppBase):
             self.video_start + 0.2, min(float(value), self.video_info.duration_sec)
         )
         self.video_end = val
+        self._stop_clip_preview()
         self._update_video_ui()
         self._schedule_thumb("end", val)
 
@@ -1399,6 +2303,7 @@ class AudioMontageApp(_AppBase):
         if self.video_info is None:
             return
         self.video_start = max(0.0, min(self.video_start + delta, self.video_end - 0.2))
+        self._stop_clip_preview()
         self._update_video_ui()
         self._schedule_thumb("start", self.video_start)
 
@@ -1409,6 +2314,7 @@ class AudioMontageApp(_AppBase):
             self.video_start + 0.2,
             min(self.video_end + delta, self.video_info.duration_sec),
         )
+        self._stop_clip_preview()
         self._update_video_ui()
         self._schedule_thumb("end", self.video_end)
 
@@ -1418,6 +2324,7 @@ class AudioMontageApp(_AppBase):
         parsed = parse_time_str(self.v_start_entry.get())
         if parsed is not None:
             self.video_start = max(0.0, min(parsed, self.video_end - 0.2))
+            self._stop_clip_preview()
             self._schedule_thumb("start", self.video_start)
         self._update_video_ui()
 
@@ -1430,6 +2337,7 @@ class AudioMontageApp(_AppBase):
                 self.video_start + 0.2,
                 min(parsed, self.video_info.duration_sec),
             )
+            self._stop_clip_preview()
             self._schedule_thumb("end", self.video_end)
         self._update_video_ui()
 
@@ -1450,13 +2358,265 @@ class AudioMontageApp(_AppBase):
             self._load_audio_file(Path(path_str))
 
     def _cleanup_temp_audio(self) -> None:
-        self.player.unload()
+        if (
+            self.prepared_audio is not None
+            and self._loaded_player_wav == self.prepared_audio.wav_path
+        ):
+            self.player.unload()
+            self._loaded_player_wav = None
         if self.prepared_audio is not None:
             try:
                 self.prepared_audio.wav_path.unlink(missing_ok=True)
             except OSError:
                 pass
             self.prepared_audio = None
+
+    # [patch:video_waveform_v1]
+    def _set_video_audio_proc(
+        self, seq: int, proc: subprocess.Popen | None
+    ) -> None:
+        to_kill: subprocess.Popen | None = None
+        with self._proc_lock:
+            if proc is None:
+                if seq == self._video_audio_seq:
+                    self._video_audio_proc = None
+            elif seq != self._video_audio_seq:
+                to_kill = proc
+            else:
+                self._video_audio_proc = proc
+        if to_kill is not None:
+            self._terminate_proc(to_kill)
+
+    def _cancel_video_audio_proc(self) -> None:
+        with self._proc_lock:
+            proc = self._video_audio_proc
+            self._video_audio_proc = None
+        self._terminate_proc(proc)
+
+    def _cleanup_video_audio(self) -> None:
+        if (
+            self.video_prepared_audio is not None
+            and self._loaded_player_wav == self.video_prepared_audio.wav_path
+        ):
+            self.player.unload()
+            self._loaded_player_wav = None
+        if self.video_prepared_audio is not None:
+            try:
+                self.video_prepared_audio.wav_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.video_prepared_audio = None
+
+    def _start_video_audio_extraction(self, info: MediaInfo) -> None:
+        if not info.has_audio:
+            return
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            return
+        self._cancel_video_audio_proc()
+        self._video_audio_seq += 1
+        seq = self._video_audio_seq
+        self._video_audio_loading = True
+        v_path = info.path
+
+        def _on_proc(proc: subprocess.Popen | None) -> None:
+            self._set_video_audio_proc(seq, proc)
+
+        def _worker() -> None:
+            try:
+                prepared = prepare_audio_for_preview(
+                    v_path, ffmpeg, proc_callback=_on_proc
+                )
+                self.msg_queue.put(("video_audio_loaded", seq, prepared))
+            except CancelledError:
+                return
+            except Exception as exc:
+                if seq != self._video_audio_seq:
+                    return
+                log_error("Erreur extraction audio vidéo", traceback.format_exc())
+                self.msg_queue.put(("video_audio_error", seq, str(exc)))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _desired_timeline_mode(self) -> str:
+        if self.prepared_audio is not None:
+            return "music"
+        if self.video_info is not None:
+            return "video"
+        return "empty"
+
+    def _has_playable_timeline_audio(self) -> bool:
+        if self._timeline_mode == "music":
+            return self.prepared_audio is not None
+        if self._timeline_mode == "video":
+            return self.video_prepared_audio is not None
+        return False
+
+    def _current_play_volume(self) -> float:
+        if self._timeline_mode == "video":
+            return min(1.0, float(self.orig_vol_slider.get()) / 100.0)
+        return min(1.0, float(self.music_vol_slider.get()) / 100.0)
+
+    def _current_range(self) -> tuple[float, float]:
+        if self._timeline_mode == "video" and self.video_info is not None:
+            return self.video_start, self.video_end
+        return self.music_start, self._effective_music_end()
+
+    def _stop_playback_quietly(self) -> None:
+        if self._tick_job is not None:
+            try:
+                self.after_cancel(self._tick_job)
+            except Exception:
+                pass
+            self._tick_job = None
+        self.player.stop()
+        if hasattr(self, "play_btn"):
+            self.play_btn.configure(text="▶ Lire")
+
+    def _ensure_player_source(self, mode: str) -> None:
+        if mode == "music" and self.prepared_audio is not None:
+            target = self.prepared_audio.wav_path
+            dur = self.prepared_audio.duration_sec
+        elif mode == "video" and self.video_prepared_audio is not None:
+            target = self.video_prepared_audio.wav_path
+            dur = self.video_prepared_audio.duration_sec
+        else:
+            if self._loaded_player_wav is not None:
+                self.player.unload()
+                self._loaded_player_wav = None
+            return
+        if self._loaded_player_wav != target:
+            self.player.load(target, dur)
+            self._loaded_player_wav = target
+
+    def _sync_timeline_mode(
+        self, preserve_view: bool = False, force: bool = False
+    ) -> None:
+        prev_mode = self._timeline_mode
+        mode = self._desired_timeline_mode()
+        if not force and mode == prev_mode:
+            return
+
+        if mode != prev_mode:
+            if prev_mode == "music":
+                self._music_playhead = self.waveform.playhead
+            elif prev_mode == "video":
+                self._video_playhead = self.waveform.playhead
+            self._stop_playback_quietly()
+
+        self._timeline_mode = mode
+        if mode == "empty":
+            self._ensure_player_source("empty")
+            self.waveform.clear()
+            self.m_start_entry.delete(0, "end")
+            self.m_start_entry.insert(0, "00:00.000")
+            self.m_end_entry.delete(0, "end")
+            self.m_end_entry.insert(0, "00:00.000")
+            self.playhead_label.configure(text="Curseur : 00:00.000")
+            self.music_dur_label.configure(text="Sélection : —")
+            if hasattr(self, "aud_card_title_label"):
+                self.aud_card_title_label.configure(text="Découpage musique")
+            self._set_audio_controls_enabled(False)
+            return
+
+        if mode == "music" and self.prepared_audio is not None:
+            self._ensure_player_source("music")
+            keep_view = preserve_view and prev_mode == "music"
+            cur_ph = self.waveform.playhead if keep_view else self._music_playhead
+            self.waveform.set_timeline(
+                peaks=self.prepared_audio.peaks,
+                duration=self.prepared_audio.duration_sec,
+                sel_start=self.music_start,
+                sel_end=self.music_end,
+                min_selection=0.1,
+                preserve_view=keep_view,
+                wave_color="#4ea1f3",
+                empty_message="",
+                flat_mode=False,
+                playhead=cur_ph,
+            )
+            if hasattr(self, "aud_card_title_label"):
+                self.aud_card_title_label.configure(text="Découpage musique")
+            self._set_audio_controls_enabled(not self.is_exporting)
+            self._update_music_entries()
+            self.playhead_label.configure(
+                text=f"Curseur : {format_time_ms(self.waveform.playhead)}"
+            )
+            return
+
+        if mode == "video" and self.video_info is not None:
+            self._ensure_player_source("video")
+            keep_view = preserve_view and prev_mode == "video"
+            cur_ph = self.waveform.playhead if keep_view else self._video_playhead
+            if self.video_prepared_audio is not None:
+                peaks = self.video_prepared_audio.peaks
+                flat_mode = False
+                empty_msg = ""
+            elif not self.video_info.has_audio:
+                peaks = []
+                flat_mode = True
+                empty_msg = "Vidéo muette — glissez D / F ou zoomez pour découper"
+            elif self._video_audio_loading:
+                peaks = []
+                flat_mode = True
+                empty_msg = "Extraction de la piste audio d'origine pour la forme d'onde…"
+            else:
+                peaks = []
+                flat_mode = True
+                empty_msg = "Forme d'onde indisponible — glissez D / F pour découper"
+
+            self.waveform.set_timeline(
+                peaks=peaks,
+                duration=self.video_info.duration_sec,
+                sel_start=self.video_start,
+                sel_end=self.video_end,
+                min_selection=0.2,
+                preserve_view=keep_view,
+                wave_color="#3fb994",
+                empty_message=empty_msg,
+                flat_mode=flat_mode,
+                playhead=cur_ph,
+            )
+            if hasattr(self, "aud_card_title_label"):
+                title = (
+                    "Découpage vidéo (audio)"
+                    if self.video_info.has_audio
+                    else "Découpage vidéo (muet)"
+                )
+                self.aud_card_title_label.configure(text=title)
+            self._set_audio_controls_enabled(not self.is_exporting)
+            self._update_music_entries()
+            self.playhead_label.configure(
+                text=f"Curseur : {format_time_ms(self.waveform.playhead)}"
+            )
+
+    def _clear_audio(self) -> None:
+        if self.is_exporting:
+            return
+        self._stop_clip_preview()
+        self._stop_playback_quietly()
+        self._audio_load_seq += 1
+        self._audio_loading = False
+        self._cleanup_temp_audio()
+        self.music_start = 0.0
+        self.music_end = 0.0
+        self._music_playhead = 0.0
+        self.audio_label.configure(
+            text="Aucune musique (optionnel)",
+            text_color=("gray35", "gray70"),
+        )
+        if self.video_info is None or self.video_info.has_audio:
+            self._set_orig_vol_display(self._orig_vol_no_music)
+        if (
+            self.video_info is not None
+            and self.video_info.has_audio
+            and self.video_prepared_audio is None
+            and not self._video_audio_loading
+        ):
+            self._start_video_audio_extraction(self.video_info)
+        self._sync_timeline_mode(preserve_view=False, force=True)
+        self._update_mode_ui(force=True)
+        self.status_label.configure(text=self._describe_ready_status())
 
     def _load_audio_file(self, path: Path) -> None:
         ffmpeg = find_ffmpeg()
@@ -1471,12 +2631,15 @@ class AudioMontageApp(_AppBase):
         self.settings["last_audio_dir"] = str(resolved.parent)
         save_settings(self.settings)
 
+        self._stop_clip_preview()
         self._stop_playback()
         self._audio_load_seq += 1
+        self._audio_loading = True
         seq = self._audio_load_seq
+        self._update_mode_ui(force=True)
 
         self.audio_label.configure(
-            text=f"Préparation de {_short_name(resolved, 24)}…",
+            text=f"Préparation de {_short_name(resolved, 22)}…",
             text_color=("gray30", "gray75"),
         )
         self.status_label.configure(text="Décodage audio et calcul de la forme d'onde…")
@@ -1487,16 +2650,44 @@ class AudioMontageApp(_AppBase):
                 self.msg_queue.put(("audio_loaded", seq, prepared))
             except Exception as exc:
                 log_error("Erreur chargement audio", traceback.format_exc())
-                self.msg_queue.put(("load_error", "musique", str(exc)))
+                self.msg_queue.put(("load_error", "musique", str(exc), seq))
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _set_audio_controls_enabled(self, enabled: bool) -> None:
-        state = "normal" if enabled else "disabled"
+        if not enabled:
+            for w in (
+                self.play_btn,
+                self.stop_btn,
+                self.preview_end_btn,
+                self.zoom_in_btn,
+                self.zoom_out_btn,
+                self.zoom_reset_btn,
+                self.m_start_minus_btn,
+                self.m_start_plus_btn,
+                self.m_end_minus_btn,
+                self.m_end_plus_btn,
+                self.m_start_entry,
+                self.m_end_entry,
+                self.fit_btn,
+            ):
+                w.configure(state="disabled")
+            self.waveform.set_enabled(False)
+            return
+
+        is_video = self._timeline_mode == "video"
+        is_music = self._timeline_mode == "music"
+        active = is_video or is_music
+        can_play = (is_music and self.prepared_audio is not None) or (
+            is_video and self.video_prepared_audio is not None
+        )
+
+        play_state = "normal" if can_play else "disabled"
+        for w in (self.play_btn, self.stop_btn, self.preview_end_btn):
+            w.configure(state=play_state)
+
+        edit_state = "normal" if active else "disabled"
         for w in (
-            self.play_btn,
-            self.stop_btn,
-            self.preview_end_btn,
             self.zoom_in_btn,
             self.zoom_out_btn,
             self.zoom_reset_btn,
@@ -1506,10 +2697,17 @@ class AudioMontageApp(_AppBase):
             self.m_end_plus_btn,
             self.m_start_entry,
             self.m_end_entry,
-            self.fit_btn,
         ):
-            w.configure(state=state)
-        self.waveform.set_enabled(enabled)
+            w.configure(state=edit_state)
+
+        self.fit_btn.configure(
+            state=(
+                "normal"
+                if (is_music and self.video_info is not None)
+                else "disabled"
+            )
+        )
+        self.waveform.set_enabled(active)
 
     def _effective_music_end(self) -> float:
         if self.video_info is None:
@@ -1518,6 +2716,20 @@ class AudioMontageApp(_AppBase):
         return min(self.music_end, self.music_start + v_kept)
 
     def _update_overlay_and_music_summary(self) -> None:
+        if self._timeline_mode == "video" and self.video_info is not None:
+            v_kept = max(0.0, self.video_end - self.video_start)
+            orig_active = (
+                self.video_info.has_audio
+                and float(self.orig_vol_slider.get()) > 0.05
+            )
+            fi = float(self.fade_in_slider.get()) if orig_active else 0.0
+            fo = float(self.fade_out_slider.get()) if orig_active else 0.0
+            self.waveform.set_overlay_params(None, fi, fo)
+            self.music_dur_label.configure(
+                text=f"Sélection : {format_time_ms(v_kept)}"
+            )
+            return
+
         v_kept = (
             max(0.0, self.video_end - self.video_start)
             if self.video_info is not None
@@ -1539,23 +2751,47 @@ class AudioMontageApp(_AppBase):
             self.music_dur_label.configure(text=f"Sélection : {format_time_ms(sel)}")
 
     def _update_music_entries(self) -> None:
+        if self._timeline_mode == "video" and self.video_info is not None:
+            s_val, e_val = self.video_start, self.video_end
+        else:
+            s_val, e_val = self.music_start, self.music_end
         self.m_start_entry.delete(0, "end")
-        self.m_start_entry.insert(0, format_time_ms(self.music_start))
+        self.m_start_entry.insert(0, format_time_ms(s_val))
         self.m_end_entry.delete(0, "end")
-        self.m_end_entry.insert(0, format_time_ms(self.music_end))
+        self.m_end_entry.insert(0, format_time_ms(e_val))
         self._update_overlay_and_music_summary()
 
     def _on_waveform_range_change(self, start: float, end: float) -> None:
+        self._stop_clip_preview()
+        if self._timeline_mode == "video" and self.video_info is not None:
+            start_changed = abs(start - self.video_start) > 1e-4
+            end_changed = abs(end - self.video_end) > 1e-4
+            self.video_start = start
+            self.video_end = end
+            self._update_video_ui(sync_waveform=False)
+            if start_changed:
+                self._schedule_thumb("start", self.video_start)
+            if end_changed:
+                self._schedule_thumb("end", self.video_end)
+            return
         self.music_start = start
         self.music_end = end
         self._update_music_entries()
 
     def _on_waveform_seek(self, t: float) -> None:
+        if self._timeline_mode == "video":
+            self._video_playhead = t
+        elif self._timeline_mode == "music":
+            self._music_playhead = t
         self.playhead_label.configure(text=f"Curseur : {format_time_ms(t)}")
+        if not self._has_playable_timeline_audio():
+            return
         if self.player.is_playing or self.player.is_paused:
-            eff_end = self._effective_music_end()
-            target_end = eff_end if t < eff_end - 0.05 else self.waveform.duration
-            self.player.set_volume(min(1.0, float(self.music_vol_slider.get()) / 100.0))
+            self._stop_clip_preview()
+            self._ensure_player_source(self._timeline_mode)
+            _start_b, end_b = self._current_range()
+            target_end = end_b if t < end_b - 0.05 else self.waveform.duration
+            self.player.set_volume(self._current_play_volume())
             if self.player.play(t, target_end):
                 self.play_btn.configure(text="⏸ Pause")
                 self._start_tick_loop()
@@ -1565,32 +2801,60 @@ class AudioMontageApp(_AppBase):
         self.zoom_label.configure(text=f"{zoom:.1f}×".replace(".", ","))
 
     def _nudge_music_start(self, delta: float) -> None:
+        if self._timeline_mode == "video" and self.video_info is not None:
+            self._nudge_video_start(delta)
+            return
         if self.prepared_audio is None:
             return
         self.music_start = max(0.0, min(self.music_start + delta, self.music_end - 0.1))
+        self._stop_clip_preview()
         self.waveform.set_selection(self.music_start, self.music_end)
         self._update_music_entries()
 
     def _nudge_music_end(self, delta: float) -> None:
+        if self._timeline_mode == "video" and self.video_info is not None:
+            self._nudge_video_end(delta)
+            return
         if self.prepared_audio is None:
             return
         self.music_end = max(
             self.music_start + 0.1,
             min(self.music_end + delta, self.prepared_audio.duration_sec),
         )
+        self._stop_clip_preview()
         self.waveform.set_selection(self.music_start, self.music_end)
         self._update_music_entries()
 
     def _apply_m_start_entry(self) -> None:
+        if self._timeline_mode == "video" and self.video_info is not None:
+            parsed = parse_time_str(self.m_start_entry.get())
+            if parsed is not None:
+                self.video_start = max(0.0, min(parsed, self.video_end - 0.2))
+                self._stop_clip_preview()
+                self._schedule_thumb("start", self.video_start)
+            self._update_video_ui()
+            return
         if self.prepared_audio is None:
             return
         parsed = parse_time_str(self.m_start_entry.get())
         if parsed is not None:
             self.music_start = max(0.0, min(parsed, self.music_end - 0.1))
+            self._stop_clip_preview()
             self.waveform.set_selection(self.music_start, self.music_end)
         self._update_music_entries()
 
     def _apply_m_end_entry(self) -> None:
+        if self._timeline_mode == "video" and self.video_info is not None:
+            parsed = parse_time_str(self.m_end_entry.get())
+            if parsed is not None:
+                self.video_end = max(
+                    self.video_start + 0.2,
+                    min(parsed, self.video_info.duration_sec),
+                )
+                self._stop_clip_preview()
+                self._schedule_thumb("end", self.video_end)
+            self._update_video_ui()
+            return
         if self.prepared_audio is None:
             return
         parsed = parse_time_str(self.m_end_entry.get())
@@ -1599,11 +2863,16 @@ class AudioMontageApp(_AppBase):
                 self.music_start + 0.1,
                 min(parsed, self.prepared_audio.duration_sec),
             )
+            self._stop_clip_preview()
             self.waveform.set_selection(self.music_start, self.music_end)
         self._update_music_entries()
 
     def _fit_music_to_video(self) -> None:
-        if self.prepared_audio is None or self.video_info is None:
+        if (
+            self._timeline_mode != "music"
+            or self.prepared_audio is None
+            or self.video_info is None
+        ):
             return
         v_kept = max(0.2, self.video_end - self.video_start)
         if self.music_start + 0.1 > self.prepared_audio.duration_sec:
@@ -1612,13 +2881,16 @@ class AudioMontageApp(_AppBase):
             self.music_start + 0.1,
             min(self.prepared_audio.duration_sec, self.music_start + v_kept),
         )
+        self._stop_clip_preview()
         self.waveform.set_selection(self.music_start, self.music_end)
         self._update_music_entries()
 
     # ---- Pré-écoute audio & curseur animé ----
     def _toggle_play(self) -> None:
-        if self.prepared_audio is None:
+        if not self._has_playable_timeline_audio():
             return
+        self._stop_clip_preview()
+        self._ensure_player_source(self._timeline_mode)
         if self.player.is_playing:
             self.player.pause()
             self.play_btn.configure(text="▶ Lire")
@@ -1630,15 +2902,15 @@ class AudioMontageApp(_AppBase):
             return
 
         cur = self.waveform.playhead
-        eff_end = self._effective_music_end()
-        if cur < self.music_start or cur >= eff_end - 0.05:
-            start = self.music_start
-            end = eff_end
+        start_b, end_b = self._current_range()
+        if cur < start_b or cur >= end_b - 0.05:
+            start = start_b
+            end = end_b
         else:
             start = cur
-            end = eff_end
+            end = end_b
 
-        self.player.set_volume(min(1.0, float(self.music_vol_slider.get()) / 100.0))
+        self.player.set_volume(self._current_play_volume())
         if self.player.play(start, end):
             self.play_btn.configure(text="⏸ Pause")
             self._start_tick_loop()
@@ -1649,29 +2921,28 @@ class AudioMontageApp(_AppBase):
             )
 
     def _preview_last_seconds(self) -> None:
-        if self.prepared_audio is None:
+        if not self._has_playable_timeline_audio():
             return
-        eff_end = self._effective_music_end()
-        start = max(self.music_start, eff_end - 3.0)
-        self.player.set_volume(min(1.0, float(self.music_vol_slider.get()) / 100.0))
-        if self.player.play(start, eff_end):
+        self._stop_clip_preview()
+        self._ensure_player_source(self._timeline_mode)
+        start_b, end_b = self._current_range()
+        start = max(start_b, end_b - 3.0)
+        self.player.set_volume(self._current_play_volume())
+        if self.player.play(start, end_b):
             self.play_btn.configure(text="⏸ Pause")
             self._start_tick_loop()
 
     def _stop_playback(self) -> None:
-        if self._tick_job is not None:
-            try:
-                self.after_cancel(self._tick_job)
-            except Exception:
-                pass
-            self._tick_job = None
-        self.player.stop()
-        if hasattr(self, "play_btn"):
-            self.play_btn.configure(text="▶ Lire")
-        if self.prepared_audio is not None and hasattr(self, "waveform"):
-            self.waveform.set_playhead(self.music_start)
+        self._stop_playback_quietly()
+        if self._timeline_mode != "empty" and hasattr(self, "waveform"):
+            start_b, _end_b = self._current_range()
+            if self._timeline_mode == "video":
+                self._video_playhead = start_b
+            else:
+                self._music_playhead = start_b
+            self.waveform.set_playhead(start_b)
             self.playhead_label.configure(
-                text=f"Curseur : {format_time_ms(self.music_start)}"
+                text=f"Curseur : {format_time_ms(start_b)}"
             )
 
     def _start_tick_loop(self) -> None:
@@ -1685,6 +2956,10 @@ class AudioMontageApp(_AppBase):
     def _tick_playback(self) -> None:
         self._tick_job = None
         pos = self.player.current_position()
+        if self._timeline_mode == "video":
+            self._video_playhead = pos
+        elif self._timeline_mode == "music":
+            self._music_playhead = pos
         self.waveform.set_playhead(pos, auto_follow=True)
         self.playhead_label.configure(text=f"Curseur : {format_time_ms(pos)}")
         if self.player.is_playing:
@@ -1697,16 +2972,30 @@ class AudioMontageApp(_AppBase):
         pct = int(round(float(value)))
         txt = f"{pct} %" if pct <= 100 else f"{pct} % (boost export)"
         self.music_vol_label.configure(text=txt)
-        self.player.set_volume(min(1.0, pct / 100.0))
+        if self._timeline_mode == "music":
+            self.player.set_volume(min(1.0, pct / 100.0))
+        self._stop_clip_preview()
 
     def _on_orig_vol(self, value: float) -> None:
-        self.orig_vol_label.configure(text=f"{int(round(float(value)))} %")
+        pct = int(round(float(value)))
+        if self.prepared_audio is not None:
+            self._orig_vol_with_music = float(pct)
+        else:
+            self._orig_vol_no_music = float(pct)
+        self.orig_vol_label.configure(text=f"{pct} %")
+        if self._timeline_mode == "video":
+            self.player.set_volume(min(1.0, pct / 100.0))
+        self._stop_clip_preview()
+        self._update_mode_ui()
+        if self._timeline_mode == "video":
+            self._update_overlay_and_music_summary()
 
     def _on_fade_change(self, _value: float) -> None:
         fi = float(self.fade_in_slider.get())
         fo = float(self.fade_out_slider.get())
         self.fade_in_label.configure(text=f"{fi:.1f} s".replace(".", ","))
         self.fade_out_label.configure(text=f"{fo:.1f} s".replace(".", ","))
+        self._stop_clip_preview()
         self._update_overlay_and_music_summary()
 
     # ---- Export final ----
@@ -1715,12 +3004,9 @@ class AudioMontageApp(_AppBase):
         state = "disabled" if running else "normal"
         self.video_btn.configure(state=state)
         self.audio_btn.configure(state=state)
-        self.music_vol_slider.configure(state=state)
-        self.fade_in_slider.configure(state=state)
-        self.fade_out_slider.configure(state=state)
-        self.normalize_chk.configure(state=state)
 
         if running:
+            self._stop_clip_preview()
             self._stop_playback()
             self._set_video_controls_enabled(False)
             self._set_audio_controls_enabled(False)
@@ -1732,13 +3018,8 @@ class AudioMontageApp(_AppBase):
             )
         else:
             self._set_video_controls_enabled(self.video_info is not None)
-            self._set_audio_controls_enabled(self.prepared_audio is not None)
-            self.run_btn.configure(
-                state="normal",
-                text="3. Exporter la vidéo (.mp4)",
-                fg_color=("#1f8b4c", "#239b56"),
-                hover_color=("#186f3c", "#1d8348"),
-            )
+            self._set_audio_controls_enabled(self._timeline_mode != "empty")
+            self._update_mode_ui(force=True)
 
     def _on_primary_click(self) -> None:
         if self.is_exporting:
@@ -1759,33 +3040,37 @@ class AudioMontageApp(_AppBase):
         if self.video_info is None:
             messagebox.showwarning("Vidéo manquante", "Sélectionnez d'abord une vidéo.")
             return
-        if self.prepared_audio is None:
-            messagebox.showwarning(
-                "Musique manquante", "Sélectionnez d'abord une musique."
-            )
-            return
 
+        self._stop_clip_preview()
         self.cancel_event.clear()
         self.last_output = None
         self.open_btn.configure(state="disabled")
         self._set_export_state(True)
         self.progress.set(0.02)
 
+        has_music = self.prepared_audio is not None
         settings = ExportSettings(
             video_path=self.video_info.path,
             video_info=self.video_info,
             video_start=self.video_start,
             video_end=self.video_end,
-            audio_path=self.prepared_audio.source_path,
-            audio_start=self.music_start,
-            audio_end=self.music_end,
-            music_volume_pct=float(self.music_vol_slider.get()),
+            audio_path=(
+                self.prepared_audio.source_path
+                if self.prepared_audio is not None
+                else None
+            ),
+            audio_start=self.music_start if has_music else 0.0,
+            audio_end=self.music_end if has_music else 0.0,
+            music_volume_pct=float(self.music_vol_slider.get()) if has_music else 0.0,
             orig_volume_pct=(
                 float(self.orig_vol_slider.get()) if self.video_info.has_audio else 0.0
             ),
             fade_in_sec=float(self.fade_in_slider.get()),
             fade_out_sec=float(self.fade_out_slider.get()),
             normalize_music=bool(self.normalize_var.get()),
+            video_fade_type=self._get_video_fade_type(),
+            video_fade_in_sec=self._get_video_fade_in(),
+            video_fade_out_sec=self._get_video_fade_out(),
         )
 
         def _worker() -> None:
@@ -1814,71 +3099,136 @@ class AudioMontageApp(_AppBase):
                 item = self.msg_queue.get_nowait()
                 kind = item[0]
                 if kind == "video_loaded":
-                    info: MediaInfo = item[1]
+                    _, seq, info = item
+                    if seq != self._video_load_seq:
+                        continue
+                    self._stop_clip_preview()
+                    self._cancel_thumb_jobs()
+                    self._cancel_video_audio_proc()
+                    self._video_audio_seq += 1
+                    self._video_audio_loading = False
+                    self._cleanup_video_audio()
                     self.video_info = info
                     self.video_start = 0.0
                     self.video_end = info.duration_sec
+                    self._video_playhead = 0.0
                     self.video_label.configure(
-                        text=_short_name(info.path),
+                        text=_short_name(info.path, 28),
                         text_color=("gray10", "gray95"),
                     )
+                    self.thumb_start_canvas.reset_empty()
+                    self.thumb_end_canvas.reset_empty()
                     self.v_start_slider.configure(from_=0.0, to=info.duration_sec)
                     self.v_end_slider.configure(from_=0.0, to=info.duration_sec)
+                    if info.has_audio:
+                        target_orig = (
+                            self._orig_vol_with_music
+                            if self.prepared_audio is not None
+                            else self._orig_vol_no_music
+                        )
+                        self._set_orig_vol_display(target_orig)
                     self._set_video_controls_enabled(not self.is_exporting)
+                    if self.prepared_audio is None:
+                        if info.has_audio:
+                            self._start_video_audio_extraction(info)
+                        self._sync_timeline_mode(preserve_view=False, force=True)
+                    else:
+                        self._update_mode_ui(force=True)
                     self._update_video_ui()
                     self._fetch_thumb("start", 0.0)
                     self._fetch_thumb("end", info.duration_sec)
-                    self.status_label.configure(
-                        text=(
-                            "Vidéo chargée. Ajustez la coupe ou sélectionnez une musique."
-                            if self.prepared_audio is None
-                            else "Prêt à exporter ! La musique s'arrêtera à la fin de la vidéo."
+                    self.status_label.configure(text=self._describe_ready_status())
+                elif kind == "video_audio_loaded":
+                    _, seq, prepared = item
+                    if seq != self._video_audio_seq:
+                        prepared.wav_path.unlink(missing_ok=True)
+                        continue
+                    self._video_audio_loading = False
+                    self._cleanup_video_audio()
+                    self.video_prepared_audio = prepared
+                    if self._timeline_mode == "video":
+                        self._sync_timeline_mode(preserve_view=True, force=True)
+                        self.status_label.configure(text=self._describe_ready_status())
+                elif kind == "video_audio_error":
+                    _, seq, _err_msg = item
+                    if seq != self._video_audio_seq:
+                        continue
+                    self._video_audio_loading = False
+                    if self._timeline_mode == "video":
+                        self._sync_timeline_mode(preserve_view=True, force=True)
+                        self.status_label.configure(
+                            text="Forme d'onde indisponible — glissez D/F sur la frise ou cliquez sur ▶ 3s."
                         )
-                    )
                 elif kind == "thumb":
                     _, which, seq, pil_img = item
                     if seq == self._thumb_seq[which]:
-                        ctk_img = ctk.CTkImage(
-                            light_image=pil_img, dark_image=pil_img, size=pil_img.size
+                        self._clip_canvas(which).set_thumbnail(pil_img)
+                elif kind == "clip_ready":
+                    _, which, seq, clip = item
+                    if seq != self._clip_seq[which] or not self._clip_loading[which]:
+                        if clip is not None and clip.wav_path is not None:
+                            try:
+                                clip.wav_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        continue
+                    self._clip_loading[which] = False
+                    if clip is None:
+                        self._clip_canvas(which).stop_to_idle()
+                        self.status_label.configure(
+                            text="Aperçu 3 s indisponible pour cet extrait."
                         )
-                        self._thumb_imgs[which] = ctk_img
-                        lbl = (
-                            self.thumb_start_label
-                            if which == "start"
-                            else self.thumb_end_label
-                        )
-                        lbl.configure(image=ctk_img, text="")
+                    else:
+                        self._start_clip_playback(which, clip)
+                elif kind == "clip_error":
+                    _, which, seq, err_msg = item
+                    if seq != self._clip_seq[which]:
+                        continue
+                    self._clip_loading[which] = False
+                    self._clip_canvas(which).stop_to_idle()
+                    self.status_label.configure(
+                        text=f"Aperçu 3 s impossible : {err_msg}"
+                    )
                 elif kind == "audio_loaded":
                     _, seq, prepared = item
                     if seq != self._audio_load_seq:
                         prepared.wav_path.unlink(missing_ok=True)
                         continue
+                    self._audio_loading = False
+                    self._stop_clip_preview()
                     self._cleanup_temp_audio()
                     self.prepared_audio = prepared
                     self.music_start = 0.0
                     self.music_end = prepared.duration_sec
-                    self.player.load(prepared.wav_path, prepared.duration_sec)
+                    self._music_playhead = 0.0
                     self.audio_label.configure(
-                        text=_short_name(prepared.source_path),
+                        text=_short_name(prepared.source_path, 24),
                         text_color=("gray10", "gray95"),
                     )
-                    self.waveform.set_audio(prepared.peaks, prepared.duration_sec)
-                    self._set_audio_controls_enabled(not self.is_exporting)
-                    self._update_music_entries()
-                    self.playhead_label.configure(text="Curseur : 00:00.000")
+                    if self.video_info is None or self.video_info.has_audio:
+                        self._set_orig_vol_display(self._orig_vol_with_music)
+                    self._sync_timeline_mode(preserve_view=False, force=True)
+                    self._update_mode_ui(force=True)
                     self.status_label.configure(
                         text=(
                             "Musique prête. Glissez D/F sur la forme d'onde ou utilisez la molette pour zoomer."
                         )
                     )
                 elif kind == "load_error":
-                    _, what, err_msg = item
+                    what, err_msg = item[1], item[2]
+                    req_seq = item[3] if len(item) >= 4 else None
                     if what == "vidéo":
+                        if req_seq is not None and req_seq != self._video_load_seq:
+                            continue
                         self.video_label.configure(
                             text="Échec du chargement",
                             text_color=("#b03a2e", "#ec7063"),
                         )
                     else:
+                        if req_seq is not None and req_seq != self._audio_load_seq:
+                            continue
+                        self._audio_loading = False
+                        self._update_mode_ui(force=True)
                         self.audio_label.configure(
                             text="Échec du chargement",
                             text_color=("#b03a2e", "#ec7063"),
@@ -1929,8 +3279,13 @@ class AudioMontageApp(_AppBase):
 
     def _on_close(self) -> None:
         self.cancel_event.set()
+        self._stop_clip_preview()
         self._stop_playback()
+        self._cancel_thumb_jobs()
+        self._terminate_all_preview_procs()
+        self._cancel_video_audio_proc()
         self._cleanup_temp_audio()
+        self._cleanup_video_audio()
         self.player.close()
         self.destroy()
 
